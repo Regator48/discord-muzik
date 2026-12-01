@@ -6,18 +6,20 @@ import {
 	type ChannelSelectMenuInteraction,
 	EmbedBuilder,
 	type MentionableSelectMenuInteraction,
+	MessageFlags,
 	PermissionFlagsBits,
 	type RoleSelectMenuInteraction,
 	type StringSelectMenuInteraction,
 	type TextChannel,
 	type UserSelectMenuInteraction,
-	MessageFlags,
 } from "discord.js";
 import type { Player, Track, TrackStartEvent } from "lavalink-client";
 import { I18N, t } from "../../structures/I18n";
 import { Event, type Lavamusic } from "../../structures/index";
 import type { Requester } from "../../types";
 import { LavamusicEventType } from "../../types/events";
+import { HK_STATIONS } from "../../utils/HkRadio";
+import { getNowPlaying } from "../../utils/HkRadioNow";
 import { trackStart } from "../../utils/SetupSystem";
 
 export default class TrackStart extends Event {
@@ -46,22 +48,42 @@ export default class TrackStart extends Event {
 			);
 		}
 
-		const embed = new EmbedBuilder()
-			.setAuthor({
-				name: t(I18N.player.trackStart.now_playing, { lng: locale }),
-				iconURL:
-					this.client.config.icons[track.info.sourceName] || this.client.user?.displayAvatarURL(),
-			})
-			.setDescription(
-				`**[${track.info.title}](${track.info.uri})**\n` +
-					`-# ${t(I18N.player.trackStart.author)}: ${track.info.author}\n` +
-					`-# ${t(I18N.player.trackStart.duration)}: ${track.info.duration ? this.client.utils.formatTime(track.info.duration) : "LIVE"}\n` +
-					`-# ${t(I18N.player.trackStart.requested_by, { user: (track.requester as Requester).username })}`,
-			)
-			.setColor(this.client.color.main);
+		const hkFm = (track.pluginInfo?.clientData as { hkFm?: { key: string } } | undefined)?.hkFm;
+		const fmStation = hkFm ? HK_STATIONS.find((s) => s.key === hkFm.key) : undefined;
 
-		if (track.info.artworkUrl) {
-			embed.setThumbnail(track.info.artworkUrl);
+		let embed: EmbedBuilder;
+		if (fmStation) {
+			// Radio stream: info.title is the station label, info.isStream is true.
+			// Enrich with the live programme from the station's public EPG —
+			// fail-soft and 5-min cached, so this is usually instant.
+			const now = await getNowPlaying(fmStation);
+			const lines = [
+				`**${track.info.title}**`,
+				`-# ${track.info.author ?? fmStation.nameEn} · 🔴 LIVE`,
+			];
+			if (now) lines.push("", `📻 **${now.program}**${now.host ? ` — ${now.host}` : ""}`);
+			embed = new EmbedBuilder()
+				.setAuthor({ name: "📡 現正播放 · On Air", iconURL: this.client.user?.displayAvatarURL() })
+				.setDescription(lines.join("\n"))
+				.setColor(this.client.color.main);
+			if (now?.art) embed.setThumbnail(now.art);
+		} else {
+			embed = new EmbedBuilder()
+				.setAuthor({
+					name: t(I18N.player.trackStart.now_playing, { lng: locale }),
+					iconURL:
+						this.client.config.icons[track.info.sourceName] || this.client.user?.displayAvatarURL(),
+				})
+				.setDescription(
+					`**[${track.info.title}](${track.info.uri})**\n` +
+						`-# ${t(I18N.player.trackStart.author)}: ${track.info.author}\n` +
+						`-# ${t(I18N.player.trackStart.duration)}: ${track.info.duration ? this.client.utils.formatTime(track.info.duration) : "LIVE"}\n` +
+						`-# ${t(I18N.player.trackStart.requested_by, { user: (track.requester as Requester).username })}`,
+				)
+				.setColor(this.client.color.main);
+			if (track.info.artworkUrl) {
+				embed.setThumbnail(track.info.artworkUrl);
+			}
 		}
 
 		const upcoming = player.queue.tracks.slice(0, 5);

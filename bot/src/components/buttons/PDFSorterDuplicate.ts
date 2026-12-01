@@ -122,7 +122,8 @@ export default class PDFSorterDuplicate extends Component {
 		}
 
 		const { filename, sourcePath, targetPath } = entry;
-		const unsortedDir = "/var/www/html/data/Regator47/files/Downloads/UnsortedPDF";
+		const unsortedDir =
+			process.env.PDF_UNSORTED_DIR ?? "/var/www/html/data/Regator47/files/Downloads/UnsortedPDF";
 		const fullSourcePath = path.join(unsortedDir, filename);
 
 		console.log(`[PDFSorter] Checking if source exists: ${fullSourcePath}`);

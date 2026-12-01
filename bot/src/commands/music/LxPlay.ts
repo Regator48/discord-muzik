@@ -213,7 +213,7 @@ export default class LxPlay extends Command {
 			const res = await fetch(searchUrl, { signal: AbortSignal.timeout(15000) });
 			const data = await res.json();
 			tracks = data?.tracks || [];
-		} catch (e) {
+		} catch {
 			return await ctx.editMessage({
 				content: "",
 				embeds: [
@@ -357,6 +357,7 @@ export default class LxPlay extends Command {
 			if (searchResult && Array.isArray(searchResult.tracks) && searchResult.tracks.length > 0) {
 				const track = searchResult.tracks[0];
 				applyLxMetadata(track, selected);
+				player.set("fm", null);
 				await player.queue.add(track);
 				// Store LX metadata so autoplay can suggest the same artist's songs
 				player.set("lxTrack", { name: selected.name, singer: selected.singer });

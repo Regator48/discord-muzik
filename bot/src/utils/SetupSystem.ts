@@ -33,7 +33,9 @@ function neb(embed: EmbedBuilder, player: Player, client: Lavamusic, locale: str
 		title: player.queue.current.info.title,
 		uri: player.queue.current.info.uri,
 		author: player.queue.current.info.author,
-		length: client.utils.formatTime(player.queue.current.info.duration),
+		length: player.queue.current.info.isStream
+			? "LIVE"
+			: client.utils.formatTime(player.queue.current.info.duration),
 		requester: (player.queue.current.requester as Requester).id,
 	});
 	return embed
@@ -185,7 +187,7 @@ async function trackStart(
 				title: track.info.title,
 				uri: track.info.uri,
 				author: track.info.author,
-				length: client.utils.formatTime(track.info.duration),
+				length: track.info.isStream ? "LIVE" : client.utils.formatTime(track.info.duration),
 				requester: (track.requester as Requester).id,
 			}),
 		)
@@ -262,7 +264,9 @@ async function updateSetup(client: Lavamusic, guild: Guild, locale: string): Pro
 						title: player.queue.current.info.title,
 						uri: player.queue.current.info.uri,
 						author: player.queue.current.info.author,
-						length: client.utils.formatTime(player.queue.current.info.duration),
+						length: player.queue.current.info.isStream
+							? "LIVE"
+							: client.utils.formatTime(player.queue.current.info.duration),
 						requester: (player.queue.current.requester as Requester).id,
 					}),
 				)

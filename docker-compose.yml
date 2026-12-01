@@ -21,14 +21,6 @@ services:
     env_file:
       - ./lx-proxy/.env
 
-  ytdlp-proxy:
-    build:
-      context: ./ytdlp-service
-      dockerfile: Dockerfile
-    container_name: ytdlp-proxy
-    restart: unless-stopped
-    network_mode: host
-
   music-bot:
     build:
       context: ./bot
@@ -38,10 +30,15 @@ services:
     network_mode: host
     env_file:
       - ./bot/.env
+    volumes:
+      - bot-data:/app/data
     environment:
-      - DATABASE_URL=file:./lavamusic.db
+      - DATABASE_URL=file:/app/data/lavamusic.db
       - YTDLP_PROXY=http://127.0.0.1:4567
       - LX_PROXY_URL=http://127.0.0.1:4568
     depends_on:
       - lavalink
       - lx-proxy
+
+volumes:
+  bot-data:

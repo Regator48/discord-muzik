@@ -50,7 +50,7 @@ export default class Skip extends Command {
 		// skip() throws RangeError when the queue is empty, so stop instead;
 		// with autoplay enabled let stopPlaying trigger the next track
 		if (!player.queue.tracks.length) {
-			await player.stopPlaying(false, Boolean(autoplay));
+			await player.stopPlaying(false, player.get("fm") ? false : Boolean(autoplay));
 		} else {
 			await player.skip();
 		}

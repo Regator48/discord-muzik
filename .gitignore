@@ -20,3 +20,10 @@ dist/
 
 # OS junk
 .DS_Store
+
+# Env/config variants
+.env.*
+!*.env.example
+*.bak
+lavalink/application.yml.*
+backups/

@@ -1,3 +1,4 @@
+import base64
 import http.server
 import json
 import os
@@ -5,6 +6,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import ssl
+import subprocess
 import re
 import threading
 import time
@@ -703,6 +705,86 @@ def search_all(keyword):
     return results[:15]
 
 
+# --- TVB live channels (AES-128 HLS) -> continuous MP3 for Lavalink ---
+# Lavaplayer 2.2.6 has no AES-128 support, so the encrypted TVB audio rendition
+# (3/a128000/index_admarker.m3u8) ends instantly when handed to Lavalink.
+# ffmpeg does understand the AES key, so we demux/transcode here and serve a
+# plain, endless audio/mpeg stream that Lavalink treats like any radio feed.
+TVB_API = "https://news.tvb.com/app/public/live/stream/{ch}"
+TVB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_tvb_cache = {}
+_tvb_lock = threading.Lock()
+
+
+def tvb_audio_url(ch, force=False):
+    """Resolve the audio-only HLS playlist for a TVB channel (C=83台, F=財經)."""
+    with _tvb_lock:
+        hit = _tvb_cache.get(ch)
+        if hit and not force and time.time() - hit[1] < 600:
+            return hit[0]
+
+    body = json.dumps({}).encode()
+    req = urllib.request.Request(
+        TVB_API.format(ch=ch),
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": TVB_UA},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    stream_url = (data.get("data") or {}).get("stream_url")
+    if not stream_url:
+        raise RuntimeError("TVB: no stream_url")
+
+    # Do NOT follow the CDN redirect here: that extra TLS hop from Python is the
+    # flaky part (intermittent SSLV3_ALERT_HANDSHAKE_FAILURE). ffmpeg follows the
+    # redirect itself and `-map 0:a:0` selects the audio rendition, which is both
+    # more reliable and one round-trip cheaper.
+    with _tvb_lock:
+        _tvb_cache[ch] = (stream_url, time.time())
+    return stream_url
+
+
+# --- Relay stats (surfaced via /health) ---
+_STARTED_AT = time.time()
+RELAY_STATS_LOCK = threading.Lock()
+RELAY_STATS: dict = {}
+
+
+def _new_route_stats():
+    return {
+        "opens": 0,
+        "started": 0,
+        "closes": 0,
+        "bytes_served": 0,
+        "last_ok": None,
+        "last_error": None,
+        "last_error_at": None,
+    }
+
+
+def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None):
+    now = time.time()
+    with RELAY_STATS_LOCK:
+        st = RELAY_STATS.setdefault(route, _new_route_stats())
+        if opens:
+            st["opens"] += opens
+        if started:
+            st["started"] += started
+            st["last_ok"] = now
+        if closes:
+            st["closes"] += closes
+        if bytes_served:
+            st["bytes_served"] += bytes_served
+            st["last_ok"] = now
+        if error is not None:
+            st["last_error"] = str(error)[:300]
+            st["last_error_at"] = now
+
+
 # --- HTTP Handler ---
 
 class LXHandler(http.server.BaseHTTPRequestHandler):
@@ -722,6 +804,116 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _relay_mp3(self, get_url, route="unknown"):
+        """Serve a continuous MP3 restream of any HLS/ICY URL.
+
+        Headers are only sent once ffmpeg has produced audio, so a dead upstream
+        yields a 503 instead of "200 OK with silence" (which made Lavalink report
+        a loaded-but-silent track).
+        """
+        attempt = 0
+        empties = 0
+        started = False
+        self._relay_route = route
+        relay_stat(route, opens=1)
+
+        while attempt < 500:
+            attempt += 1
+            # Reuse the cached URL first; forcing a fresh resolve on every retry
+            # hammers TVB's API and is what triggered its TLS rate-limiting.
+            force = attempt > 1 and attempt % 4 == 1
+            try:
+                url = get_url(force)
+            except Exception as e:
+                print(f"[relay] resolve failed (attempt {attempt}): {e}", flush=True)
+                relay_stat(route, error=f"resolve failed (attempt {attempt}): {e}")
+                empties += 1
+                if empties >= 3 and not started:
+                    return self._relay_unavailable("upstream resolve failed")
+                time.sleep(3)
+                continue
+
+            hls_opts = ["-live_start_index", "-2"] if ".m3u8" in url else []
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                # Some CDNs (881903's edge) 403 ffmpeg's default Lavf/* UA.
+                "-user_agent", TVB_UA,
+                *hls_opts,
+                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-rw_timeout", "15000000",
+                "-protocol_whitelist", "http,https,tcp,tls,crypto",
+                "-i", url, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100", "-b:a", "128k",
+                "-f", "mp3", "pipe:1",
+            ]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+                )
+            except Exception as e:
+                print(f"[relay] ffmpeg spawn failed (attempt {attempt}): {e}", flush=True)
+                relay_stat(route, error=f"ffmpeg spawn failed: {e}")
+                empties += 1
+                if empties >= 3 and not started:
+                    return self._relay_unavailable("ffmpeg unavailable")
+                time.sleep(3)
+                continue
+
+            wrote = 0
+            try:
+                while True:
+                    try:
+                        chunk = proc.stdout.read(8192)
+                    except Exception:
+                        break
+                    if not chunk:
+                        break
+                    if not started:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "audio/mpeg")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        started = True
+                        relay_stat(route, started=1)
+                    wrote += len(chunk)
+                    relay_stat(route, bytes_served=len(chunk))
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                proc.kill()
+                relay_stat(route, closes=1)
+                return
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    proc.kill()
+
+            if wrote == 0:
+                empties += 1
+                print(f"[relay] upstream produced no audio (attempt {attempt}, empties={empties})", flush=True)
+                if empties >= 3 and not started:
+                    return self._relay_unavailable("upstream produced no audio")
+            else:
+                empties = 0
+            time.sleep(2 if started else 1)
+
+        if started:
+            relay_stat(route, closes=1)
+        if not started:
+            return self._relay_unavailable("gave up")
+
+    def _relay_unavailable(self, reason):
+        """Fail loudly instead of hanging the client on a silent stream."""
+        print(f"[relay] unavailable: {reason}", flush=True)
+        relay_stat(getattr(self, "_relay_route", "unknown"), closes=1, error=reason)
+        try:
+            self._json({"error": reason}, 503)
+        except Exception:
+            pass
+
     def do_OPTIONS(self):
         self.send_response(204)
         self._cors()
@@ -737,7 +929,41 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
 
         if parsed.path == "/health":
-            return self._json({"status": "ok", "uptime": time.time()})
+            with RELAY_STATS_LOCK:
+                stations = {k: dict(v) for k, v in RELAY_STATS.items()}
+            return self._json({
+                "status": "ok",
+                "uptime_seconds": round(time.time() - _STARTED_AT),
+                "stations": stations,
+            })
+
+        if parsed.path == "/tvb/stream":
+            ch = (params.get("ch", ["C"])[0] or "C").upper()
+            if ch not in ("C", "F"):
+                return self._json({"error": "ch must be C or F"}, 400)
+            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}")
+
+        if parsed.path == "/radio/stream":
+            raw = params.get("u", [""])[0]
+            if not raw:
+                return self._json({"error": "missing u"}, 400)
+            try:
+                src = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
+            except Exception:
+                return self._json({"error": "bad base64"}, 400)
+            if not src.startswith(("http://", "https://")):
+                return self._json({"error": "u must be an http(s) URL"}, 400)
+            return self._relay_mp3(
+                lambda _force: src,
+                route="radio:" + (urllib.parse.urlparse(src).netloc or "unknown"),
+            )
+
+        if parsed.path == "/tvb/url":
+            ch = (params.get("ch", ["C"])[0] or "C").upper()
+            try:
+                return self._json({"url": tvb_audio_url(ch)})
+            except Exception as e:
+                return self._json({"error": str(e)}, 502)
 
         if parsed.path == "/search":
             q = params.get("q", [""])[0]
@@ -780,6 +1006,6 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), LXHandler)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), LXHandler)
     print(f"LX Proxy listening on port {PORT}")
     server.serve_forever()

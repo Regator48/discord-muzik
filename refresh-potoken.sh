@@ -66,8 +66,8 @@ if [ -n "$RESULT" ]; then
   VISITOR_DATA=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin)['visitorData'])")
   
   # Update application.yml
-  sed -i "s/^    potoken:.*/    potoken: \"$PO_TOKEN\"/" /home/regator47/discord-bot/lavalink/application.yml
-  sed -i "s/^    visitorData:.*/    visitorData: \"$VISITOR_DATA\"/" /home/regator47/discord-bot/lavalink/application.yml
+  sed -i "s/^    potoken:.*/    potoken: \"$PO_TOKEN\"/" "$(cd "$(dirname "$0")" && pwd)/lavalink/application.yml"
+  sed -i "s/^    visitorData:.*/    visitorData: \"$VISITOR_DATA\"/" "$(cd "$(dirname "$0")" && pwd)/lavalink/application.yml"
   
   # Restart lavalink
   docker restart lavalink

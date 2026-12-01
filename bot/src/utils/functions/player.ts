@@ -36,6 +36,7 @@ export const requesterTransformer = (requester: any): Requester => {
  * @returns {Promise<void>} A promise that resolves when the function is done.
  */
 export async function autoPlayFunction(player: Player, lastTrack?: Track): Promise<void> {
+	if (player.get("fm")) return;
 	if (!player.get("autoplay")) return;
 	if (!lastTrack) return;
 
@@ -67,8 +68,7 @@ export async function autoPlayFunction(player: Player, lastTrack?: Track): Promi
 					); // remove the lastPlayed track if it's in there..
 					return response;
 				})
-				logger.warn("Error caught and ignored");
-			if (res && res.tracks.length > 0)
+							if (res && res.tracks.length > 0)
 				await player.queue.add(
 					res.tracks.slice(0, 5).map((track: { pluginInfo: { clientData: any } }) => {
 						// transform the track plugininfo so you can figure out if the track is from autoplay or not.
@@ -97,8 +97,7 @@ export async function autoPlayFunction(player: Player, lastTrack?: Track): Promi
 				); // remove the lastPlayed track if it's in there..
 				return response;
 			})
-			logger.warn("Error caught and ignored");
-		if (res && res.tracks.length > 0)
+					if (res && res.tracks.length > 0)
 			await player.queue.add(
 				res.tracks.slice(0, 5).map((track: { pluginInfo: { clientData: any } }) => {
 					// transform the track plugininfo so you can figure out if the track is from autoplay or not.
@@ -111,7 +110,7 @@ export async function autoPlayFunction(player: Player, lastTrack?: Track): Promi
 			);
 		return;
 	}
-	if (lastTrack.info.sourceName === "http") {
+	if ((lastTrack.info.sourceName as string) === "http") {
 		// LX Chinese music autoplay: suggest the same artist's song via the LX proxy
 		const lxTrack = player.get<{ name: string; singer: string }>("lxTrack");
 		if (!lxTrack) return;

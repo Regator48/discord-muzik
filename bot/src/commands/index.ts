@@ -46,6 +46,7 @@ import Autoplay from "./music/Autoplay";
 import ClearQueue from "./music/ClearQueue";
 import Error from "./music/Error";
 import FairPlay from "./music/FairPlay";
+import FmRadio from "./music/FmRadio";
 import Grab from "./music/Grab";
 import Join from "./music/Join";
 import Leave from "./music/Leave";
@@ -122,6 +123,7 @@ export const CommandList = [
 	ClearQueue,
 	Error,
 	FairPlay,
+	FmRadio,
 	Grab,
 	Join,
 	Leave,

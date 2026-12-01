@@ -1,5 +1,8 @@
 FROM python:3.12-alpine
 
+# ffmpeg handles the AES-128 HLS that Lavaplayer cannot decrypt
+RUN apk add --no-cache ffmpeg
+
 WORKDIR /app
 
 COPY server.py .

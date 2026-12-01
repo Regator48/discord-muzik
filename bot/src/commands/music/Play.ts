@@ -126,40 +126,6 @@ export default class Play extends Command {
 		return await ctx.editMessage(response);
 	}
 
-	private async loadBatch(
-		player: any,
-		user: { id: string },
-		batch: (ProxyEntry | SpotifyItem)[],
-		type: "youtube" | "spotify",
-	): Promise<{ tracks: (Track | null)[]; added: number }> {
-		console.log("[Play] loadBatch: type", type, "batch size", batch.length);
-		const tracks = await mapLimit(batch, 4, async (item) => {
-			if (type === "spotify") {
-				const resolved = await proxyResolve(`ytsearch:${item.query || item.title}`);
-				console.log("[Play] loadBatch: resolved", item.query, "->", resolved?.title, "| url:", resolved?.pageUrl);
-				if (!resolved) return null;
-				const track = await loadProxyTrack(player, user, resolved);
-				console.log("[Play] loadBatch: loaded track:", track?.info?.title, "| loadType:", track ? "ok" : "null");
-				return track;
-			}
-			const track = await loadProxyTrack(player, user, item as ProxyEntry);
-			console.log("[Play] loadBatch: loaded youtube entry:", item.title, "| loadType:", track ? "ok" : "null");
-			return track;
-		});
-		let added = 0;
-		for (const track of tracks) {
-			if (!track) {
-				console.log("[Play] loadBatch: skipped null track");
-				continue;
-			}
-			await player.queue.add(track);
-			added++;
-			console.log("[Play] loadBatch: queued track", track.info?.title);
-		}
-		console.log("[Play] loadBatch: total added", added);
-		return { tracks, added };
-	}
-
 	private async searchAndQueueTrack(
 		player: any,
 		user: any,
@@ -318,7 +284,6 @@ export default class Play extends Command {
 	}
 
 	public async run(client: Lavamusic, ctx: Context, args: string[]): Promise<any> {
-		console.error("[Play] run: started, query:", args.join(" "));
 		const query = args.join(" ");
 		await ctx.sendDeferMessage(ctx.locale(I18N.commands.play.loading));
 		let player = client.manager.getPlayer(ctx.guild.id);
@@ -405,6 +370,8 @@ export default class Play extends Command {
 			});
 		}
 
+		// A normal song (or playlist) ends any radio session
+		player.set("fm", null);
 		await player.queue.add(response.loadType === "playlist" ? response.tracks : response.tracks[0]);
 
 		const fairPlayEnabled = player.get<boolean>("fairplay");

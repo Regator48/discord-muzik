@@ -114,6 +114,7 @@ export default class LoadPlaylist extends Command {
 				],
 			});
 		}
+		player.set("fm", null);
 		player.queue.add(tracks);
 
 		if (!player.playing && player.queue.tracks.length > 0) await player.play({ paused: false });

@@ -1,3 +1,4 @@
+import type { Player } from "lavalink-client";
 import {
 	LavalinkManager,
 	type LavalinkNodeOptions,
@@ -5,7 +6,9 @@ import {
 	type SearchResult,
 } from "lavalink-client";
 import { autoPlayFunction, requesterTransformer } from "../utils/functions/player";
+import { retuneStation } from "../utils/HkRadio";
 import type Lavamusic from "./Lavamusic";
+import logger from "./Logger";
 
 export default class LavalinkClient extends LavalinkManager {
 	public client: Lavamusic;
@@ -37,6 +40,35 @@ export default class LavalinkClient extends LavalinkManager {
 			autoMove: true,
 		});
 		this.client = client;
+
+		// Live radio self-heal: a dropped HLS edge fires trackError/trackStuck,
+		// so re-tune the same station instead of ending the session.
+		const isCurrentRadioTrack = (player: Player, track: unknown): boolean => {
+			const state = player.get<{ key: string }>("fm");
+			const stamp = (track as { pluginInfo?: { clientData?: { hkFm?: { key?: string } } } } | null)
+				?.pluginInfo?.clientData?.hkFm;
+			return Boolean(state && stamp?.key && stamp.key === state.key);
+		};
+
+		this.on("trackError", (player, track, payload) => {
+			console.log(
+				`[FM] trackError (guild ${player.guildId}): ${payload?.exception?.message ?? "unknown"}`,
+			);
+			if (isCurrentRadioTrack(player, track)) retuneStation(this.client, player);
+		});
+		this.on("trackStuck", (player, track, payload) => {
+			logger.warn(`[FM] trackStuck (guild ${player.guildId}): ${payload?.thresholdMs ?? "?"}ms`);
+			if (isCurrentRadioTrack(player, track)) retuneStation(this.client, player);
+		});
+		this.on("trackEnd", (player, track) => {
+			// Only a station we are still tuned to may trigger a re-tune; the delayed
+			// STOPPED event of a track we just replaced must not.
+			if (isCurrentRadioTrack(player, track)) retuneStation(this.client, player);
+		});
+		// Lavalink routes a live stream that simply ends into queueEnd(), NOT trackEnd
+		// (trackEnd is only emitted when autoplay produced a next track). Without this
+		// the radio dies silently when an upstream relay closes.
+		this.on("queueEnd", (player) => retuneStation(this.client, player));
 	}
 
 	/**

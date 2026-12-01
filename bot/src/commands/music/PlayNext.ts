@@ -14,6 +14,7 @@ import {
 	Speak,
 	ViewChannel,
 } from "../../utils/Permissions";
+import { loadProxyTrack, proxyResolve } from "../../utils/ProxyStream";
 
 export default class PlayNext extends Command {
 	constructor(client: Lavamusic) {
@@ -82,19 +83,40 @@ export default class PlayNext extends Command {
 
 		await ctx.sendDeferMessage(ctx.locale(I18N.commands.playnext.loading));
 
-		let response: SearchResult;
+		let response: SearchResult | undefined;
 		try {
-			response = (await player.search({ query }, ctx.author)) as SearchResult;
-		} catch (_error) {
-			return await ctx.editMessage({
-				content: "",
-				embeds: [
-					this.client
-						.embed()
-						.setColor(this.client.color.red)
-						.setDescription(ctx.locale(I18N.commands.play.errors.search_error)),
-				],
-			});
+			// Lavalink's YouTube source is broken upstream (plugin 1.18.2 can no
+			// longer decipher YouTube's player JS), so resolve through yt-dlp first.
+			const resolved = await proxyResolve(
+				/^https?:\/\//i.test(query) ? query : `ytsearch:${query}`,
+			);
+			if (resolved) {
+				const track = await loadProxyTrack(player, ctx.author as { id: string }, resolved);
+				if (track) {
+					response = { loadType: "track", tracks: [track], pluginInfo: {} } as SearchResult;
+				}
+			}
+		} catch (error) {
+			console.warn(
+				"[PlayNext] proxy resolve failed:",
+				error instanceof Error ? error.message : error,
+			);
+		}
+
+		if (!response) {
+			try {
+				response = (await player.search({ query }, ctx.author)) as SearchResult;
+			} catch (_error) {
+				return await ctx.editMessage({
+					content: "",
+					embeds: [
+						this.client
+							.embed()
+							.setColor(this.client.color.red)
+							.setDescription(ctx.locale(I18N.commands.play.errors.search_error)),
+					],
+				});
+			}
 		}
 
 		const embed = this.client.embed();

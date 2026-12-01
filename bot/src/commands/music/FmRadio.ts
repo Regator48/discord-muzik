@@ -1,0 +1,378 @@
+import {
+	ActionRowBuilder,
+	ButtonBuilder,
+	ButtonStyle,
+	EmbedBuilder,
+	type GuildMember,
+	MessageFlags,
+	StringSelectMenuBuilder,
+	type VoiceChannel,
+} from "discord.js";
+import { Command, type Context, type Lavamusic } from "../../structures/index";
+import {
+	findStation,
+	GROUP_EMOJI,
+	HK_STATIONS,
+	type HkGroup,
+	type HkStation,
+	stationLabel,
+	stopRadio,
+	tuneStation,
+} from "../../utils/HkRadio";
+import { formatNowPlaying, getNowPlaying } from "../../utils/HkRadioNow";
+import {
+	Connect,
+	EmbedLinks,
+	ReadMessageHistory,
+	SendMessages,
+	Speak,
+	ViewChannel,
+} from "../../utils/Permissions";
+
+const PICK_TIMEOUT_MS = 60_000;
+
+/** Unique per guild+invoker so two `#fm` pickers in one guild can't cross-wire. */
+const fmPickId = (guildId: string, userId: string): string => `fm:pick:${guildId}:${userId}`;
+const fmStopId = (guildId: string, userId: string): string => `fm:stop:${guildId}:${userId}`;
+
+const GROUP_TITLE: Record<HkGroup, string> = {
+	RTHK: "📻 香港電台 RTHK",
+	"881903": "🎙️ 商業電台 881903",
+	Metro: "📡 新城廣播 Metro Radio",
+	TVB: "📺 無綫電視 TVB（聲音直播）",
+};
+
+export default class FmRadio extends Command {
+	constructor(client: Lavamusic) {
+		super(client, {
+			name: "fm",
+			description: {
+				content:
+					"Listen to live Hong Kong radio & TV news audio (RTHK · 881903 · Metro · TVB) in your voice channel",
+				usage: "fm [station | stop | status]",
+				examples: ["fm", "fm 3", "fm 903", "fm rthk1", "fm stop"],
+			},
+			category: "music",
+			aliases: ["hkfm"],
+			cooldown: 5,
+			args: false,
+			vote: false,
+			player: {
+				voice: true,
+				dj: false,
+				active: false,
+				djPerm: null,
+			},
+			permissions: {
+				dev: false,
+				client: [SendMessages, ReadMessageHistory, ViewChannel, EmbedLinks, Connect, Speak],
+				user: [],
+			},
+			slashCommand: true,
+			options: [
+				{
+					name: "station",
+					description: "Station number/name, or stop/status",
+					type: 3,
+					required: false,
+					choices: [
+						...HK_STATIONS.map((station, index) => ({
+							name: `${index + 1}. ${station.nameEn} · ${station.name}`,
+							value: station.key,
+						})),
+						{ name: "Stop the radio", value: "stop" },
+						{ name: "Show what's on air", value: "status" },
+					],
+				},
+			],
+		});
+	}
+
+	private listEmbed(client: Lavamusic, activeKey?: string): any {
+		const lines: string[] = [];
+		let group: HkGroup | null = null;
+
+		HK_STATIONS.forEach((station, index) => {
+			if (station.group !== group) {
+				group = station.group;
+				if (lines.length > 0) lines.push("");
+				lines.push(`**${GROUP_TITLE[group]}**`);
+			}
+			const marker = station.key === activeKey ? " ▶" : "";
+			lines.push(
+				`${index + 1}. ${GROUP_EMOJI[station.group]} ${station.nameEn} · ${station.name} — ${station.desc}${marker}`,
+			);
+		});
+
+		lines.push("");
+		lines.push(`-# Pick a station from the menu below · \`#fm stop\` ends the radio.`);
+
+		return client
+			.embed()
+			.setColor(client.color.main)
+			.setTitle("香港電台 · 商業電台 · 新城 · 無綫新聞 — HK Live Radio")
+			.setDescription(lines.join("\n"));
+	}
+	/** Select menu (16 options < 25 limit) + Stop button for the picker message. */
+	private pickerComponents(guildId: string, userId: string, disabled = false) {
+		const select = new StringSelectMenuBuilder()
+			.setCustomId(fmPickId(guildId, userId))
+			.setPlaceholder("🎧 Pick a station…")
+			.addOptions(
+				HK_STATIONS.map((station) => ({
+					label: `${station.nameEn} · ${station.name}`.slice(0, 100),
+					description: `${station.group} · ${station.desc}`.slice(0, 100),
+					value: station.key,
+				})),
+			)
+			.setDisabled(disabled);
+
+		const stop = new ButtonBuilder()
+			.setCustomId(fmStopId(guildId, userId))
+			.setLabel("Stop radio")
+			.setEmoji("⏹️")
+			.setStyle(ButtonStyle.Danger)
+			.setDisabled(disabled);
+
+		return [
+			new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select),
+			new ActionRowBuilder<ButtonBuilder>().addComponents(stop),
+		];
+	}
+
+	/** Stop-only row for the LIVE card (no select menu once tuned in). */
+	private stopRow(guildId: string, userId: string) {
+		return [
+			new ActionRowBuilder<ButtonBuilder>().addComponents(
+				new ButtonBuilder()
+					.setCustomId(fmStopId(guildId, userId))
+					.setLabel("Stop radio")
+					.setEmoji("⏹️")
+					.setStyle(ButtonStyle.Danger),
+			),
+		];
+	}
+
+	private async tune(
+		client: Lavamusic,
+		ctx: Context,
+		station: HkStation,
+		respond: (payload: any) => Promise<any> = (payload) => ctx.editMessage(payload),
+	): Promise<any> {
+		const memberVoiceChannel = (ctx.member as GuildMember | null)?.voice?.channel as
+			| VoiceChannel
+			| undefined;
+		if (!memberVoiceChannel) {
+			return await respond({
+				content: "",
+				embeds: [
+					client
+						.embed()
+						.setColor(client.color.red)
+						.setDescription("You need to be in a voice channel!"),
+				],
+			});
+		}
+
+		let player = client.manager.getPlayer(ctx.guild.id);
+		if (!player) {
+			player = client.manager.createPlayer({
+				guildId: ctx.guild.id,
+				voiceChannelId: memberVoiceChannel.id,
+				textChannelId: ctx.channel.id,
+				selfMute: false,
+				selfDeaf: true,
+				vcRegion: memberVoiceChannel.rtcRegion!,
+			});
+		}
+		if (!player.connected) await player.connect();
+
+		console.log(
+			`[FM] tune() ${station.key} vc=${memberVoiceChannel.id} connected=${player.connected}`,
+		);
+		const result = await tuneStation(client, player, station, ctx.author);
+
+		if (!result.ok) {
+			return await ctx.editMessage({
+				content: "",
+				embeds: [
+					client
+						.embed()
+						.setColor(client.color.red)
+						.setDescription(
+							`Could not tune in to **${stationLabel(station)}**.\n${result.error ?? ""}\n\n-# Try another station with \`#fm\`.`,
+						),
+				],
+			});
+		}
+
+		const footer =
+			station.group === "881903"
+				? "-# 881903 links are signed per session — if the stream drops, the bot re-tunes automatically."
+				: "-# HLS live stream · the bot re-tunes if the stream drops.";
+
+		const now = await getNowPlaying(station); // warmed here; TrackStart then hits the cache
+		const embed = client
+			.embed()
+			.setColor(client.color.green)
+			.setTitle(`${GROUP_EMOJI[station.group]} ${stationLabel(station)}`)
+			.setDescription(
+				`🔴 **LIVE** — ${station.desc}${formatNowPlaying(now)}\n\n\`#fm stop\` or the button below ends the radio · \`#fm\` for the station list\n${footer}`,
+			);
+		if (now?.art) embed.setThumbnail(now.art);
+		return await respond({
+			content: "",
+			embeds: [embed],
+			components: this.stopRow(ctx.guild.id, ctx.author?.id ?? ""),
+		});
+	}
+
+	public async run(client: Lavamusic, ctx: Context, args: string[]): Promise<any> {
+		const query = args.join(" ").trim();
+		const player = client.manager.getPlayer(ctx.guild.id);
+
+		if (/^(stop|off|停|收檔)$/i.test(query)) {
+			if (!player || !player.get("fm")) {
+				return await ctx.sendMessage({
+					embeds: [
+						client
+							.embed()
+							.setColor(client.color.red)
+							.setDescription("No radio station is tuned in. Run `#fm` to see the list."),
+					],
+				});
+			}
+			await stopRadio(player);
+			return await ctx.sendMessage({
+				embeds: [
+					client
+						.embed()
+						.setColor(client.color.main)
+						.setDescription(
+							"📴 Radio stopped. Still in the voice channel — `#leave` to disconnect.",
+						),
+				],
+			});
+		}
+
+		if (/^(status|now|nowplaying|現況)$/i.test(query)) {
+			const active = player?.get<{ key: string }>("fm");
+			const station = active ? HK_STATIONS.find((s) => s.key === active.key) : undefined;
+			if (!station) {
+				return await ctx.sendMessage({
+					embeds: [
+						client
+							.embed()
+							.setColor(client.color.red)
+							.setDescription("No radio station is tuned in. Run `#fm` to see the list."),
+					],
+				});
+			}
+			const now = await getNowPlaying(station); // fail-soft, 5-min shared cache
+			const embed = client
+				.embed()
+				.setColor(client.color.main)
+				.setTitle(`${GROUP_EMOJI[station.group]} ${stationLabel(station)}`)
+				.setDescription(`🔴 **LIVE** — ${station.desc}${formatNowPlaying(now)}`);
+			if (now?.art) embed.setThumbnail(now.art);
+			return await ctx.sendMessage({ embeds: [embed] });
+		}
+
+		if (query) {
+			const station = findStation(query);
+			if (!station) {
+				return await ctx.sendMessage({
+					embeds: [
+						client
+							.embed()
+							.setColor(client.color.red)
+							.setDescription(
+								`No HK station matches **${query}**. Run \`#fm\` for the list (or try \`#fm 903\`, \`#fm rthk3\`).`,
+							),
+					],
+				});
+			}
+			await ctx.sendDeferMessage(`Tuning in to ${stationLabel(station)}...`);
+			return await this.tune(client, ctx, station);
+		}
+
+		const activeKey = player?.get<{ key: string }>("fm")?.key;
+		await ctx.sendMessage({
+			embeds: [this.listEmbed(client, activeKey)],
+			components: this.pickerComponents(ctx.guild.id, ctx.author?.id ?? ""),
+		});
+
+		// ctx.sendMessage() resolves to an InteractionResponse for slash (no
+		// collector); grab the real Message — same shim as Search.ts.
+		let sentMessage: any = ctx.msg;
+		if (ctx.isInteraction && !sentMessage?.createMessageComponentCollector) {
+			sentMessage = await ctx.interaction!.fetchReply();
+		}
+
+		const pickId = fmPickId(ctx.guild.id, ctx.author?.id ?? "");
+
+		const collector = sentMessage.createMessageComponentCollector({
+			filter: (i: any) => i.isStringSelectMenu() && i.customId === pickId,
+			time: PICK_TIMEOUT_MS,
+		});
+
+		collector.on("collect", async (int: any) => {
+			// Only the invoker tunes; everyone else gets a hint instead of a dead click.
+			if (int.user.id !== ctx.author?.id) {
+				return await int
+					.reply({
+						content: `This picker belongs to <@${ctx.author?.id}> — run \`#fm\` for your own.`,
+						flags: MessageFlags.Ephemeral | MessageFlags.SuppressNotifications,
+					})
+					.catch(() => {});
+			}
+
+			const station = HK_STATIONS.find((st) => st.key === int.values[0]);
+			if (!station) {
+				return await int
+					.reply({
+						content: "Unknown station — run `#fm` again.",
+						flags: MessageFlags.Ephemeral | MessageFlags.SuppressNotifications,
+					})
+					.catch(() => {});
+			}
+
+			// Stop accepting further picks *before* the async tune-in starts.
+			collector.stop("picked");
+
+			await int.update({
+				content: "",
+				embeds: [
+					client
+						.embed()
+						.setColor(client.color.main)
+						.setDescription(`Tuning in to **${stationLabel(station)}**…`),
+				],
+				components: [],
+			});
+
+			return await this.tune(client, ctx, station, (payload) => int.editReply(payload));
+		});
+
+		collector.on("end", async (_collected: any, reason: string) => {
+			if (reason !== "time" && reason !== "idle") return;
+			try {
+				// The global fm:stop component may already have rewritten this message —
+				// don't resurrect the picker over the "radio stopped" card.
+				const fresh = await sentMessage.fetch().catch(() => null);
+				if (!fresh || fresh.components.length === 0) return;
+
+				const expired = EmbedBuilder.from(fresh.embeds[0]).setDescription(
+					`${fresh.embeds[0]?.description ?? ""}\n-# ⌛ Picker expired — run \`#fm\` again.`,
+				);
+				await ctx.editMessage({
+					content: "",
+					embeds: [expired],
+					components: this.pickerComponents(ctx.guild.id, ctx.author?.id ?? "", true),
+				});
+			} catch {
+				// message deleted / missing permissions — nothing to clean up
+			}
+		});
+	}
+}

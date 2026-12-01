@@ -23,7 +23,7 @@ export default class PDFSorterCheckAgain extends Component {
 		await interaction.editReply({ embeds: [embed], components: [] });
 
 		try {
-			const { stdout } = await execAsync("python3 /home/regator47/pdf_sorter.py", {
+			const { stdout } = await execAsync(`python3 ${process.env.PDF_SORTER_PATH ?? "/home/regator47/pdf_sorter.py"}`, {
 				timeout: 120000,
 				maxBuffer: 1024 * 1024
 			});

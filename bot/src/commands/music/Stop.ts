@@ -36,6 +36,7 @@ export default class Stop extends Command {
 		const player = client.manager.getPlayer(ctx.guild.id);
 		const embed = this.client.embed();
 		if (!player) return await ctx.sendMessage(ctx.locale(I18N.events.message.no_music_playing));
+		player.set("fm", null);
 		player.stopPlaying(true, false);
 
 		return await ctx.sendMessage({

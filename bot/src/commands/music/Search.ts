@@ -236,6 +236,7 @@ export default class Search extends Command {
 					track.info.sourceName = "youtube";
 					track.info.isStream = true;
 					track.info.artworkUrl = result.thumbnail;
+					player.set("fm", null);
 					player.queue.add(track);
 					if (!player.playing && player.queue.tracks.length > 0)
 						await player.play({ paused: false });

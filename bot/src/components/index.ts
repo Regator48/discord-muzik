@@ -2,6 +2,7 @@
 // Run: bun run scripts/generate-registry.ts
 // biome-ignore-all lint: generated file
 
+import FmStop from "./buttons/FmStop";
 import Forward from "./buttons/Forward";
 import LoadMore from "./buttons/LoadMore";
 import Loop from "./buttons/Loop";
@@ -17,6 +18,7 @@ import VolumeDown from "./buttons/VolumeDown";
 import VolumeUp from "./buttons/VolumeUp";
 
 export const ComponentList = [
+	FmStop,
 	Forward,
 	LoadMore,
 	Loop,
