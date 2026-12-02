@@ -581,7 +581,7 @@ def xinghai_search(keyword):
     """Search via Xinghai API (NetEase source) — returns many results"""
     try:
         url = f"https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name={urllib.parse.quote(keyword)}&br=320"
-        res = http_get(url, timeout=8)
+        res = http_get_retry(url, timeout=12)
         if isinstance(res, list):
             results = []
             for s in res:
@@ -629,6 +629,19 @@ def xinghai_netease_playlist(playlist_id):
         "items": items,
     }
 
+
+
+def http_get_retry(url, timeout=12, attempts=3, backoff=2.0):
+    """GET with retries — gdstudio/xinghai intermittently answers 503."""
+    last = None
+    for i in range(attempts):
+        try:
+            return http_get(url, timeout=timeout)
+        except Exception as e:
+            last = e
+            if i < attempts - 1:
+                time.sleep(backoff)
+    raise last
 
 def search_all(keyword):
     # Convert traditional to simplified

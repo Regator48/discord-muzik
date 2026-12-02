@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import os
 import subprocess
 import json
 import shutil
 import sys
 from urllib.parse import urlparse, parse_qs
 
-YTDLP = shutil.which("yt-dlp") or "/usr/bin/yt-dlp"
+# Prefer the standalone binary: ~/.local/bin/yt-dlp may be a stale pip wrapper
+# that crashes with ModuleNotFoundError under the systemd user environment.
+YTDLP = (
+    "/usr/bin/yt-dlp"
+    if os.path.exists("/usr/bin/yt-dlp")
+    else (shutil.which("yt-dlp") or "/usr/bin/yt-dlp")
+)
 FFMPEG = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
 
 
@@ -83,6 +90,57 @@ def spotify_entries(url, limit):
     return items
 
 
+
+# ---------------------------------------------------------------------------
+# yt-dlp resolution — shared by /resolve.
+#
+# YouTube's web client throttles non-PO-token googlevideo URLs to ~60-90 kbps,
+# which stutters. The ANDROID client still serves the classic muxed format 18
+# (mp4 360p, AAC 44kHz) at full speed, so try it first and fall back to the
+# generic bestaudio. --print values come before the -g URL, so parse from the
+# END of stdout (last line = URL).
+YTDLP_RESOLVE_ATTEMPTS = [
+    ["--extractor-args", "youtube:player_client=android", "-f", "18/best"],
+    ["-f", "bestaudio"],
+    ["-f", "best"],
+]
+
+
+def ytdlp_resolve(url):
+    for extra in YTDLP_RESOLVE_ATTEMPTS:
+        try:
+            result = subprocess.run(
+                [YTDLP, "--no-warnings", *extra, "--no-playlist",
+                 "--print", "%(title)s", "--print", "%(duration)s",
+                 "--print", "%(webpage_url)s", "--print", "%(abr)s", "-g", url],
+                capture_output=True, text=True, timeout=90
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        lines = [l for l in result.stdout.strip().split("\n") if l]
+        if result.returncode != 0 or len(lines) < 5:
+            continue
+        stream_url = lines[-1]
+        if not stream_url.startswith("http"):
+            continue
+        try:
+            abr = int(float(lines[-2]))
+        except Exception:
+            abr = 0
+        try:
+            duration = int(float(lines[-3]))
+        except Exception:
+            duration = 0
+        return {
+            "title": " ".join(lines[:-4]),
+            "duration": duration * 1000,
+            "url": stream_url,
+            "pageUrl": lines[-3],
+            "abr": abr,
+        }
+    return None
+
+
 class YtdlpHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         params = get_params(self.path)
@@ -92,67 +150,11 @@ class YtdlpHandler(BaseHTTPRequestHandler):
             if not url:
                 return send_json(self, 400, {"error": "missing url param"})
             try:
-                if url.startswith("ytsearch"):
-                    # Single yt-dlp call for search + stream URL
-                    result = subprocess.run(
-                        [YTDLP, "--no-warnings", "-f", "bestaudio", "-g",
-                         "--match-filter", "!is_live & duration>30 & duration<3600",
-                         "--print", "%(title)s", "--print", "%(duration)s",
-                         "--print", "%(webpage_url)s", url],
-                        capture_output=True, text=True, timeout=40
-                    )
-                    lines = result.stdout.strip().split("\n")
-                    if len(lines) >= 4:
-                        abr = 0
-                        try:
-                            ar = subprocess.run(
-                                [YTDLP, "--no-warnings", "-f", "bestaudio", "--print", "%(abr)s",
-                                 lines[2]],
-                                capture_output=True, text=True, timeout=20
-                            )
-                            abr = float(ar.stdout.strip()) if ar.stdout.strip() else 0
-                        except Exception:
-                            pass
-                        data = {
-                            "title": lines[0],
-                            "duration": int(lines[1]) * 1000 if lines[1].isdigit() else 0,
-                            "url": lines[3],
-                            "pageUrl": lines[2],
-                            "abr": int(abr),
-                        }
-                        send_json(self, 200, data)
-                    else:
-                        send_json(self, 404, {"error": "could not resolve"})
+                data = ytdlp_resolve(url)
+                if data:
+                    send_json(self, 200, data)
                 else:
-                    # Direct URL - get stream URL + metadata
-                    result = subprocess.run(
-                        [YTDLP, "--no-warnings", "-f", "bestaudio", "-g",
-                         "--print", "%(title)s", "--print", "%(duration)s",
-                         "--print", "%(webpage_url)s", url],
-                        capture_output=True, text=True, timeout=30
-                    )
-                    lines = result.stdout.strip().split("\n")
-                    if len(lines) >= 4:
-                        abr = 0
-                        try:
-                            ar = subprocess.run(
-                                [YTDLP, "--no-warnings", "-f", "bestaudio", "--print", "%(abr)s",
-                                 url],
-                                capture_output=True, text=True, timeout=20
-                            )
-                            abr = float(ar.stdout.strip()) if ar.stdout.strip() else 0
-                        except Exception:
-                            pass
-                        data = {
-                            "title": lines[0],
-                            "duration": int(lines[1]) * 1000 if lines[1].isdigit() else 0,
-                            "url": lines[3],
-                            "pageUrl": lines[2],
-                            "abr": int(abr),
-                        }
-                        send_json(self, 200, data)
-                    else:
-                        send_json(self, 404, {"error": "could not resolve"})
+                    send_json(self, 404, {"error": "could not resolve"})
             except Exception as e:
                 send_json(self, 500, {"error": str(e)})
 
