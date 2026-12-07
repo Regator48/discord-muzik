@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import os
 import subprocess
 import json
 import shutil
 import sys
 from urllib.parse import urlparse, parse_qs
 
-YTDLP = shutil.which("yt-dlp") or "/usr/bin/yt-dlp"
+# Prefer the standalone binary: ~/.local/bin/yt-dlp may be a stale pip wrapper
+# that crashes with ModuleNotFoundError under the systemd user environment.
+YTDLP = (
+    "/usr/bin/yt-dlp"
+    if os.path.exists("/usr/bin/yt-dlp")
+    else (shutil.which("yt-dlp") or "/usr/bin/yt-dlp")
+)
 FFMPEG = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
 
 
@@ -83,6 +90,57 @@ def spotify_entries(url, limit):
     return items
 
 
+
+# ---------------------------------------------------------------------------
+# yt-dlp resolution — shared by /resolve.
+#
+# YouTube's web client throttles non-PO-token googlevideo URLs to ~60-90 kbps,
+# which stutters. The ANDROID client still serves the classic muxed format 18
+# (mp4 360p, AAC 44kHz) at full speed, so try it first and fall back to the
+# generic bestaudio. --print values come before the -g URL, so parse from the
+# END of stdout (last line = URL).
+YTDLP_RESOLVE_ATTEMPTS = [
+    ["--extractor-args", "youtube:player_client=android", "-f", "18/best"],
+    ["-f", "bestaudio"],
+    ["-f", "best"],
+]
+
+
+def ytdlp_resolve(url):
+    for extra in YTDLP_RESOLVE_ATTEMPTS:
+        try:
+            result = subprocess.run(
+                [YTDLP, "--no-warnings", *extra, "--no-playlist",
+                 "--print", "%(title)s", "--print", "%(duration)s",
+                 "--print", "%(webpage_url)s", "--print", "%(abr)s", "-g", url],
+                capture_output=True, text=True, timeout=90
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        lines = [l for l in result.stdout.strip().split("\n") if l]
+        if result.returncode != 0 or len(lines) < 5:
+            continue
+        stream_url = lines[-1]
+        if not stream_url.startswith("http"):
+            continue
+        try:
+            abr = int(float(lines[-2]))
+        except Exception:
+            abr = 0
+        try:
+            duration = int(float(lines[-3]))
+        except Exception:
+            duration = 0
+        return {
+            "title": " ".join(lines[:-4]),
+            "duration": duration * 1000,
+            "url": stream_url,
+            "pageUrl": lines[-3],
+            "abr": abr,
+        }
+    return None
+
+
 class YtdlpHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         params = get_params(self.path)
@@ -92,67 +150,11 @@ class YtdlpHandler(BaseHTTPRequestHandler):
             if not url:
                 return send_json(self, 400, {"error": "missing url param"})
             try:
-                if url.startswith("ytsearch"):
-                    # Single yt-dlp call for search + stream URL
-                    result = subprocess.run(
-                        [YTDLP, "--no-warnings", "-f", "bestaudio", "-g",
-                         "--match-filter", "!is_live & duration>30",
-                         "--print", "%(title)s", "--print", "%(duration)s",
-                         "--print", "%(webpage_url)s", url],
-                        capture_output=True, text=True, timeout=40
-                    )
-                    lines = result.stdout.strip().split("\n")
-                    if len(lines) >= 4:
-                        abr = 0
-                        try:
-                            ar = subprocess.run(
-                                [YTDLP, "--no-warnings", "-f", "bestaudio", "--print", "%(abr)s",
-                                 lines[2]],
-                                capture_output=True, text=True, timeout=20
-                            )
-                            abr = float(ar.stdout.strip()) if ar.stdout.strip() else 0
-                        except Exception:
-                            pass
-                        data = {
-                            "title": lines[0],
-                            "duration": int(lines[1]) * 1000 if lines[1].isdigit() else 0,
-                            "url": lines[3],
-                            "pageUrl": lines[2],
-                            "abr": int(abr),
-                        }
-                        send_json(self, 200, data)
-                    else:
-                        send_json(self, 404, {"error": "could not resolve"})
+                data = ytdlp_resolve(url)
+                if data:
+                    send_json(self, 200, data)
                 else:
-                    # Direct URL - get stream URL + metadata
-                    result = subprocess.run(
-                        [YTDLP, "--no-warnings", "-f", "bestaudio", "-g",
-                         "--print", "%(title)s", "--print", "%(duration)s",
-                         "--print", "%(webpage_url)s", url],
-                        capture_output=True, text=True, timeout=30
-                    )
-                    lines = result.stdout.strip().split("\n")
-                    if len(lines) >= 4:
-                        abr = 0
-                        try:
-                            ar = subprocess.run(
-                                [YTDLP, "--no-warnings", "-f", "bestaudio", "--print", "%(abr)s",
-                                 url],
-                                capture_output=True, text=True, timeout=20
-                            )
-                            abr = float(ar.stdout.strip()) if ar.stdout.strip() else 0
-                        except Exception:
-                            pass
-                        data = {
-                            "title": lines[0],
-                            "duration": int(lines[1]) * 1000 if lines[1].isdigit() else 0,
-                            "url": lines[3],
-                            "pageUrl": lines[2],
-                            "abr": int(abr),
-                        }
-                        send_json(self, 200, data)
-                    else:
-                        send_json(self, 404, {"error": "could not resolve"})
+                    send_json(self, 404, {"error": "could not resolve"})
             except Exception as e:
                 send_json(self, 500, {"error": str(e)})
 
@@ -207,7 +209,7 @@ class YtdlpHandler(BaseHTTPRequestHandler):
             # Support HEAD request (Lavalink probes with HEAD first)
             if self.command == "HEAD":
                 self.send_response(200)
-                self.send_header("Content-Type", "audio/webm")
+                self.send_header("Content-Type", "audio/mpeg")
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
                 return
@@ -215,35 +217,43 @@ class YtdlpHandler(BaseHTTPRequestHandler):
             # Support Range header (Lavalink may request partial content)
             range_header = self.headers.get("Range")
 
-            # Use yt-dlp to stream raw audio directly (no ffmpeg transcoding = faster startup)
-            dl = None
+            # ALWAYS use yt-dlp to get stream URL - handles all URL types reliably
+            dl = ff = None
             try:
                 dl = subprocess.Popen(
                     [YTDLP, "--no-warnings", "-f", "bestaudio/b", "-o", "-",
                      "--no-playlist", url],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                ff = subprocess.Popen(
+                    [FFMPEG, "-loglevel", "error", "-i", "-", "-f", "mp3",
+                     "-ab", "128k", "-ac", "2", "-ar", "44100",
+                     "-write_xing", "1", "-id3v2_version", "3", "-avoid_negative_ts", "make_zero", "-fflags", "+genpts", "-"],
+                    stdin=dl.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if dl:
+                    dl.stdout.close()
 
-                # Stream directly - raw WebM/Opus from yt-dlp
+                # Stream directly
                 self.send_response(206 if range_header else 200)
-                self.send_header("Content-Type", "audio/webm")
+                self.send_header("Content-Type", "audio/mpeg")
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
 
                 while True:
-                    chunk = dl.stdout.read(65536)
+                    chunk = ff.stdout.read(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     self.wfile.flush()
-                dl.wait()
+                ff.wait()
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
                 print(f"[/stream] error: {e}", file=sys.stderr)
             finally:
-                if dl and dl.poll() is None:
-                    dl.kill()
+                for p in (dl, ff):
+                    if p and p.poll() is None:
+                        p.kill()
 
         else:
             send_json(self, 404, {"error": "unknown endpoint"})
@@ -264,14 +274,6 @@ class YtdlpHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    import socket
-    from http.server import ThreadingHTTPServer
-
-    class ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
-        def server_bind(self):
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            super().server_bind()
-
-    server = ReuseAddrThreadingHTTPServer(("127.0.0.1", 4567), YtdlpHandler)
-    print("yt-dlp proxy on :4567 (threaded)", file=sys.stderr)
+    server = HTTPServer(("0.0.0.0", 4567), YtdlpHandler)
+    print("yt-dlp proxy on :4567", file=sys.stderr)
     server.serve_forever()

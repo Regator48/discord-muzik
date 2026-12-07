@@ -17,7 +17,7 @@ warn() { printf '  %s !! %s %s\n' "$C_Y" "$C_0" "$*"; }
 die()  { printf '  %s FAIL %s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
 
 # ---- flags -----------------------------------------------------------------
-SERVICES='music-bot lx-proxy'; NO_DEPLOY=0; SKIP_DB=0; ROLLBACK=0
+SERVICES='music-bot lx-proxy ytdlp-proxy'; NO_DEPLOY=0; SKIP_DB=0; ROLLBACK=0
 while (($#)); do case "$1" in
   --no-deploy) NO_DEPLOY=1 ;;
   --services)  SERVICES="$2"; shift ;;
@@ -27,7 +27,7 @@ while (($#)); do case "$1" in
 esac; shift; done
 (( ROLLBACK && NO_DEPLOY )) && die '--rollback and --no-deploy are mutually exclusive'
 read -r -a SVCS <<< "$SERVICES"
-BUILDABLE=(music-bot lx-proxy); has() { [[ " ${SVCS[*]} " == *" $1 "* ]]; }  # lavalink: pulled image, never built
+BUILDABLE=(music-bot lx-proxy ytdlp-proxy); has() { [[ " ${SVCS[*]} " == *" $1 "* ]]; }  # lavalink: pulled image, never built
 for s in "${SVCS[@]}"; do docker compose config --services 2>/dev/null | grep -qx "$s" || die "unknown service: $s"; done
 
 declare -A IMG OLD_RB
@@ -121,7 +121,7 @@ for s in "${SVCS[@]}"; do
 done
 chk() { local name=$1 url=$2; shift 2; local code; code=$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 "$@" "$url" || echo 000)
   [[ $code == 200 ]] && ok "$name -> 200" || { warn "$name -> $code"; fail=1; }; }
-has lx-proxy && chk 'lx-proxy: GET /health' http://127.0.0.1:4568/health
+has lx-proxy && chk 'lx-proxy: GET /health' http://172.31.0.3:4568/health
 has lavalink && chk 'lavalink: GET /v4/info (auth)' http://127.0.0.1:2333/v4/info -H "Authorization: $LAVALINK_AUTH"
 
 step 'Summary'
