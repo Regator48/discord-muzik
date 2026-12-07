@@ -274,6 +274,6 @@ class YtdlpHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = HTTPServer(("127.0.0.1", 4567), YtdlpHandler)
+    server = HTTPServer(("0.0.0.0", 4567), YtdlpHandler)
     print("yt-dlp proxy on :4567", file=sys.stderr)
     server.serve_forever()

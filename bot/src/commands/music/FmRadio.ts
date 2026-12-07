@@ -9,6 +9,7 @@ import {
 	type VoiceChannel,
 } from "discord.js";
 import { Command, type Context, type Lavamusic } from "../../structures/index";
+import logger from "../../structures/Logger";
 import {
 	findStation,
 	GROUP_EMOJI,
@@ -28,6 +29,7 @@ import {
 	Speak,
 	ViewChannel,
 } from "../../utils/Permissions";
+import { forceVoiceRejoin, replayVoiceUpdate } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
 
@@ -186,6 +188,19 @@ export default class FmRadio extends Command {
 			});
 		}
 		if (!player.connected) await player.connect();
+		// Discord won't re-send VOICE_SERVER_UPDATE when re-joining the same voice
+		// session; replay our cached copy so Lavalink actually gets the token.
+		console.log(
+			`[FM] ${station.key}: post-connect voice token: ${player.voice?.token ? "present" : "MISSING"}`,
+		);
+		if (!player.voice?.token) {
+			forceVoiceRejoin(client, player);
+			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 1500);
+			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 4000);
+		}
+		logger.info(
+			`[FM] ${station.key}: connect() done, connected=${player.connected}, vc=${player.voiceChannelId}`,
+		);
 
 		console.log(
 			`[FM] tune() ${station.key} vc=${memberVoiceChannel.id} connected=${player.connected}`,

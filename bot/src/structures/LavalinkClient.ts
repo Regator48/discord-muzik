@@ -7,6 +7,7 @@ import {
 } from "lavalink-client";
 import { autoPlayFunction, requesterTransformer } from "../utils/functions/player";
 import { retuneStation } from "../utils/HkRadio";
+import { forceVoiceRejoin } from "../utils/VoiceStateCache";
 import type Lavamusic from "./Lavamusic";
 import logger from "./Logger";
 
@@ -15,7 +16,21 @@ export default class LavalinkClient extends LavalinkManager {
 	constructor(client: Lavamusic) {
 		super({
 			nodes: client.env.NODES as LavalinkNodeOptions[],
-			sendToShard: (guildId, payload) => client.guilds.cache.get(guildId)?.shard?.send(payload),
+			sendToShard: (guildId, payload) => {
+				const guild = client.guilds.cache.get(guildId);
+				if (!guild) {
+					logger.warn(
+						`[voice] op${payload?.op}: guild ${guildId} not in cache — cannot send to shard`,
+					);
+					return;
+				}
+				if (payload?.op === 4) {
+					logger.info(
+						`[voice] op4 join sent (guild ${guildId}, channel ${payload?.d?.channel_id}, shard ${guild.shard?.id ?? "?"})`,
+					);
+				}
+				guild.shard?.send(payload);
+			},
 			autoSkip: true,
 			client: {
 				id: client.env.CLIENT_ID,
@@ -38,6 +53,11 @@ export default class LavalinkClient extends LavalinkManager {
 				stopTimeout: 5000,
 			},
 			autoMove: true,
+			advancedOptions: {
+				debugOptions: {
+					noAudio: true,
+				},
+			},
 		});
 		this.client = client;
 
@@ -69,6 +89,25 @@ export default class LavalinkClient extends LavalinkManager {
 		// (trackEnd is only emitted when autoplay produced a next track). Without this
 		// the radio dies silently when an upstream relay closes.
 		this.on("queueEnd", (player) => retuneStation(this.client, player));
+
+		// Node WS flaps (1006) wipe the voice session while the track stays
+		// loaded. Heal: any loaded player that lost its voice token gets a
+		// gateway-level leave+re-join so Discord re-sends the handshake.
+		// NB: opt-in via VOICE_SELF_HEAL=1 — the churn can make Discord ignore
+		// the bot's voice updates entirely (observed 2026-12-03).
+		if (process.env.VOICE_SELF_HEAL === "1") {
+			setInterval(() => {
+				for (const player of this.players.values()) {
+					if (!player.voiceChannelId) continue;
+					if (player.voice?.token) continue;
+					if (!player.queue.current && !player.playing) continue;
+					logger.warn(
+						`[voice] self-heal: player ${player.guildId} has no voice token — forcing re-join`,
+					);
+					forceVoiceRejoin(this.client, player);
+				}
+			}, 30_000).unref?.();
+		}
 	}
 
 	/**

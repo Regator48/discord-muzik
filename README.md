@@ -59,7 +59,7 @@ Required env in `bot/.env` (`YTDLP_PROXY`, `LX_PROXY_URL`, `DATABASE_URL` are al
 | Var            | Notes                                                                                         |
 |----------------|-----------------------------------------------------------------------------------------------|
 | `TOKEN`        | Discord bot token                                                                             |
-| `NODES`        | Lavalink node list — with host networking use `"host":"localhost"` (not the service name), port `2333` |
+| `NODES`        | Lavalink node list — with the `botnet` bridge network use `"host":"lavalink"` (the service name), port `2333` |
 | `YTDLP_PROXY`  | `http://127.0.0.1:4567` — host-side ytdlp-proxy                                               |
 | `LX_PROXY_URL` | `http://127.0.0.1:4568` — lx-proxy search / relay API                                         |
 | `DATABASE_URL` | `file:/app/data/lavamusic.db` — SQLite now lives on the named `bot-data` volume, surviving rebuilds |

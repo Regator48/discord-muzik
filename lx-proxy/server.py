@@ -1019,6 +1019,6 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), LXHandler)
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), LXHandler)
     print(f"LX Proxy listening on port {PORT}")
     server.serve_forever()

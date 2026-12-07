@@ -4,7 +4,7 @@ import type {
 	VoiceChannel,
 } from "discord.js";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import { type SearchResult } from "lavalink-client";
+import type { SearchResult } from "lavalink-client";
 import { I18N, t } from "../../structures/I18n";
 import { Command, type Context, type Lavamusic } from "../../structures/index";
 import { applyFairPlayToQueue } from "../../utils/functions/player";
@@ -19,13 +19,14 @@ import {
 import {
 	loadProxyTrack,
 	mapLimit,
+	type PendingPlaylist,
+	type ProxyEntry,
 	proxyFetch,
 	proxyResolve,
 	qualityLine,
-	type PendingPlaylist,
-	type ProxyEntry,
 	type SpotifyItem,
 } from "../../utils/ProxyStream";
+import { forceVoiceRejoin, replayVoiceUpdate } from "../../utils/VoiceStateCache";
 
 const YT_PLAYLIST_RE = /(?:youtube\.com|youtu\.be)\/.*[?&]list=([a-zA-Z0-9_-]+)/;
 const SPOTIFY_RE = /open\.spotify\.com\/(?:playlist|album|track)\//i;
@@ -126,11 +127,7 @@ export default class Play extends Command {
 		return await ctx.editMessage(response);
 	}
 
-	private async searchAndQueueTrack(
-		player: any,
-		user: any,
-		query: string,
-	): Promise<boolean> {
+	private async searchAndQueueTrack(player: any, user: any, query: string): Promise<boolean> {
 		const resolved = await proxyResolve(`ytsearch:${query}`);
 		if (!resolved) return false;
 		const track = await loadProxyTrack(player, user, resolved);
@@ -191,15 +188,13 @@ export default class Play extends Command {
 		// stream during its critical first seconds (fixes startup stutter).
 		const remainingItems = tracksToLoad.slice(5);
 		if (remainingItems.length > 0) {
-			const results = await mapLimit(
-				remainingItems,
-				2,
-				async (item) => {
-					await new Promise((r) => setTimeout(r, 400));
-					return this.searchAndQueueTrack(player, ctx.author, item.query || item.title);
-				}
-			);
-			results.forEach((r) => { if (r) added++; });
+			const results = await mapLimit(remainingItems, 2, async (item) => {
+				await new Promise((r) => setTimeout(r, 400));
+				return this.searchAndQueueTrack(player, ctx.author, item.query || item.title);
+			});
+			results.forEach((r) => {
+				if (r) added++;
+			});
 		}
 
 		const remaining = data.items.slice(20);
@@ -207,7 +202,15 @@ export default class Play extends Command {
 			length: Math.min(20, data.items.length),
 		})}${data.items.length > 20 ? `\nDeeper into the playlist? Use the button below.` : ""}`;
 
-		return await this.startPlaylist(client, ctx, player, "spotify", Math.min(20, data.items.length), remaining, message);
+		return await this.startPlaylist(
+			client,
+			ctx,
+			player,
+			"spotify",
+			Math.min(20, data.items.length),
+			remaining,
+			message,
+		);
 	}
 
 	private async addYoutubePlaylist(
@@ -252,7 +255,8 @@ export default class Play extends Command {
 						.embed()
 						.setColor(client.color.main)
 						.setDescription(
-							ctx.locale(I18N.commands.play.loading) + ` — ${added}/${Math.min(5, tracksToLoad.length)} • already playing first song`,
+							ctx.locale(I18N.commands.play.loading) +
+								` — ${added}/${Math.min(5, tracksToLoad.length)} • already playing first song`,
 						),
 				],
 			});
@@ -263,16 +267,14 @@ export default class Play extends Command {
 		// stream during its critical first seconds (fixes startup stutter).
 		const remainingItems = tracksToLoad.slice(5);
 		if (remainingItems.length > 0) {
-			const results = await mapLimit(
-				remainingItems,
-				2,
-				async (entry) => {
-					await new Promise((r) => setTimeout(r, 400));
-					const query = entry.title + (entry.author ? ` ${entry.author}` : "");
-					return this.searchAndQueueTrack(player, ctx.author, query);
-				}
-			);
-			results.forEach((r) => { if (r) added++; });
+			const results = await mapLimit(remainingItems, 2, async (entry) => {
+				await new Promise((r) => setTimeout(r, 400));
+				const query = entry.title + (entry.author ? ` ${entry.author}` : "");
+				return this.searchAndQueueTrack(player, ctx.author, query);
+			});
+			results.forEach((r) => {
+				if (r) added++;
+			});
 		}
 
 		const remaining = data.items.slice(20);
@@ -280,7 +282,15 @@ export default class Play extends Command {
 			length: Math.min(20, data.items.length),
 		})}${data.items.length > 20 ? `\nDeeper into the playlist? Use the button below.` : ""}`;
 
-		return await this.startPlaylist(client, ctx, player, "youtube", Math.min(20, data.items.length), remaining, message);
+		return await this.startPlaylist(
+			client,
+			ctx,
+			player,
+			"youtube",
+			Math.min(20, data.items.length),
+			remaining,
+			message,
+		);
 	}
 
 	public async run(client: Lavamusic, ctx: Context, args: string[]): Promise<any> {
@@ -300,12 +310,15 @@ export default class Play extends Command {
 			});
 
 		if (!player.connected) await player.connect();
+		if (!player.voice?.token) {
+			forceVoiceRejoin(client, player);
+			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 1500);
+		}
 
 		const trimmed = query.trim();
 		const isUrl = /^https?:\/\//i.test(trimmed);
 		const isYoutubePlaylist = YT_PLAYLIST_RE.test(trimmed);
-		const isYoutube =
-			/^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/i.test(trimmed);
+		const isYoutube = /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/i.test(trimmed);
 		const isSpotify = SPOTIFY_RE.test(trimmed);
 
 		const embed = this.client.embed();

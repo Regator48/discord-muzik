@@ -3,7 +3,8 @@ services:
     image: ghcr.io/lavalink-devs/lavalink:latest
     container_name: lavalink
     restart: unless-stopped
-    network_mode: host
+    networks:
+      - botnet
     volumes:
       - ./lavalink/application.yml:/opt/Lavalink/application.yml
       - ./lavalink/plugins:/opt/Lavalink/plugins
@@ -17,7 +18,8 @@ services:
       dockerfile: Dockerfile
     container_name: lx-proxy
     restart: unless-stopped
-    network_mode: host
+    networks:
+      - botnet
     env_file:
       - ./lx-proxy/.env
 
@@ -27,18 +29,28 @@ services:
       dockerfile: Dockerfile
     container_name: music-bot
     restart: unless-stopped
-    network_mode: host
+    networks:
+      - botnet
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - ./bot/.env
     volumes:
       - bot-data:/app/data
     environment:
       - DATABASE_URL=file:/app/data/lavamusic.db
-      - YTDLP_PROXY=http://127.0.0.1:4567
-      - LX_PROXY_URL=http://127.0.0.1:4568
+      - YTDLP_PROXY=http://host.docker.internal:4567
+      - LX_PROXY_URL=http://lx-proxy:4568
     depends_on:
       - lavalink
       - lx-proxy
 
 volumes:
   bot-data:
+
+networks:
+  botnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
