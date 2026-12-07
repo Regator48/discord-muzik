@@ -184,23 +184,21 @@ interface TvbProgram {
 
 function pickTvb(programs: TvbProgram[]): NowPlaying | null {
 	if (programs.length === 0) return null;
-	let pick = programs.find((p) => p.is_current);
-	if (!pick) {
-		// Fallback when is_current is absent: compare against the start epoch
-		// embedded in the id; end_time "HH:MM" is Hong Kong local time.
-		const now = Date.now() / 1000;
-		const HKT_OFFSET = 8 * 3600;
-		pick = programs.find((p) => {
-			const start = Number(p.id?.split("_")[1]);
-			if (!Number.isFinite(start) || start <= 0 || start > now) return false;
-			const [hh, mm] = (p.end_time ?? "").split(":").map(Number);
-			if (!Number.isFinite(hh) || !Number.isFinite(mm)) return true;
-			const startMin = ((start + HKT_OFFSET) % 86_400) / 60;
-			let end = start + (hh * 60 + mm - startMin) * 60;
-			if (end <= start) end += 86_400; // slot crosses midnight
-			return now < end;
-		});
-	}
+	const now = Date.now() / 1000;
+
+	// Each program id embeds its UTC start epoch ("EPG20261202_1796140800").
+	// The EPG covers one broadcast day; is_current is unreliable, so prefer the
+	// most recently STARTED program (the live one) instead of the first match.
+	const started = programs
+		.map((p) => ({ p, start: Number(p.id?.split("_")[1]) }))
+		.filter((e) => Number.isFinite(e.start) && e.start > 0 && e.start <= now)
+		.sort((a, b) => a.start - b.start);
+	const flagged = programs.find((p) => p.is_current);
+	const pick =
+		flagged && Math.abs(Number(flagged.id?.split("_")[1]) - now) < 3600
+			? flagged
+			: (started.at(-1)?.p ?? programs[0]);
+
 	const title = pick?.title?.zh_hk || pick?.title?.zh_cn;
 	if (!pick || !title) return null;
 	// cdn.tvb.com thumbnails are hit-or-miss; skip the generic placeholder.
