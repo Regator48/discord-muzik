@@ -20,6 +20,8 @@ services:
     restart: unless-stopped
     networks:
       - botnet
+    volumes:
+      - ./ad-music:/app/ad-music:ro
     env_file:
       - ./lx-proxy/.env
 

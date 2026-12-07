@@ -6,6 +6,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import ssl
+import datetime
 import subprocess
 import re
 import threading
@@ -800,6 +801,74 @@ def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None):
 
 # --- HTTP Handler ---
 
+
+# ---------------------------------------------------------------------------
+# TVB SCTE-35 ad-break detection + local classical filler (AD_MUSIC_DIR)
+AD_MUSIC_DIR = os.environ.get("AD_MUSIC_DIR", "/app/ad-music")
+
+
+def load_ad_files():
+    try:
+        return [
+            os.path.join(AD_MUSIC_DIR, f)
+            for f in sorted(os.listdir(AD_MUSIC_DIR))
+            if f.lower().endswith((".mp3", ".flac", ".m4a", ".ogg"))
+        ]
+    except Exception:
+        return []
+
+
+_TVB_PLAYLIST_CACHE = {}   # channel -> (audio_url, at)
+
+
+def tvb_audio_playlist_url(channel):
+    """Resolve the audio rendition playlist URL (cached 10 min per channel)."""
+    hit = _TVB_PLAYLIST_CACHE.get(channel)
+    if hit and time.time() - hit[1] < 600:
+        return hit[0]
+    su = tvb_audio_url(channel, force=True)
+    master = http_get(su, timeout=10)
+    match = re.search(r'EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
+    audio_url = urllib.parse.urljoin(su, match.group(1)) if match else su
+    _TVB_PLAYLIST_CACHE[channel] = (audio_url, time.time())
+    return audio_url
+
+
+def tvb_ad_state(channel):
+    """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues."""
+    audio_url = tvb_audio_playlist_url(channel)
+    playlist = http_get_retry(audio_url, timeout=10, attempts=2)
+
+    now = time.time()
+    starts = {}
+    ends = {}
+    for line in playlist.split("\n"):
+        if not line.startswith("#EXT-X-DATERANGE"):
+            continue
+        rid = re.search(r'ID="([^"]+)"', line)
+        sdate = re.search(r'START-DATE="([^"]+)"', line)
+        dur = re.search(r"(?:^|[ ,])DURATION=([0-9.]+)", line)
+        planned = re.search(r"PLANNED-DURATION=([0-9.]+)", line)
+        if not rid or not sdate:
+            continue
+        try:
+            start = datetime.datetime.fromisoformat(
+                sdate.group(1).replace("Z", "+00:00")
+            ).timestamp()
+        except Exception:
+            continue
+        if "SCTE35-OUT" in line:
+            starts[rid.group(1)] = start
+            ends[rid.group(1)] = start + (float(planned.group(1)) if planned else 120.0)
+        if "SCTE35-IN" in line and dur:
+            ends[rid.group(1)] = start + float(dur.group(1))
+    for rid, start in starts.items():
+        end = ends.get(rid, start)
+        if start - 1 <= now < end + 1:
+            return "ad"
+    return "program"
+
+
 class LXHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -817,107 +886,161 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _relay_mp3(self, get_url, route="unknown"):
+    def _relay_mp3(self, get_url, route="unknown", channel=None):
         """Serve a continuous MP3 restream of any HLS/ICY URL.
 
         Headers are only sent once ffmpeg has produced audio, so a dead upstream
         yields a 503 instead of "200 OK with silence" (which made Lavalink report
         a loaded-but-silent track).
+
+        TVB mode (`channel` set): the audio playlist carries SCTE-35 ad markers
+        (EXT-X-DATERANGE). A watcher thread tracks them; during ad breaks the
+        source switches to local classical music (AD_MUSIC_DIR) and back — the
+        MP3 pipe to Lavalink never restarts, so the switch is a sub-second cut.
         """
+        ad_files = load_ad_files() if channel else []
+        ads_on = bool(ad_files)
+        flag = {"mode": "program", "stop": False}
+        if ads_on and channel:
+            watcher = threading.Thread(
+                target=self._ad_watcher, args=(channel, flag), daemon=True
+            )
+            watcher.start()
+            print(f"[relay] {route}: ad replacement active ({len(ad_files)} tracks)", flush=True)
+
         attempt = 0
         empties = 0
         started = False
+        mode = "program"
+        ad_index = 0
         self._relay_route = route
         relay_stat(route, opens=1)
 
-        while attempt < 500:
-            attempt += 1
-            # Reuse the cached URL first; forcing a fresh resolve on every retry
-            # hammers TVB's API and is what triggered its TLS rate-limiting.
-            force = attempt > 1 and attempt % 4 == 1
-            try:
-                url = get_url(force)
-            except Exception as e:
-                print(f"[relay] resolve failed (attempt {attempt}): {e}", flush=True)
-                relay_stat(route, error=f"resolve failed (attempt {attempt}): {e}")
-                empties += 1
-                if empties >= 3 and not started:
-                    return self._relay_unavailable("upstream resolve failed")
-                time.sleep(3)
-                continue
+        try:
+            while attempt < 500:
+                attempt += 1
 
-            hls_opts = ["-live_start_index", "-2"] if ".m3u8" in url else []
-            cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-                # Some CDNs (881903's edge) 403 ffmpeg's default Lavf/* UA.
-                "-user_agent", TVB_UA,
-                *hls_opts,
-                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                "-rw_timeout", "15000000",
-                "-protocol_whitelist", "http,https,tcp,tls,crypto",
-                "-i", url, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100", "-b:a", "128k",
-                "-f", "mp3", "pipe:1",
-            ]
-            try:
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
-                )
-            except Exception as e:
-                print(f"[relay] ffmpeg spawn failed (attempt {attempt}): {e}", flush=True)
-                relay_stat(route, error=f"ffmpeg spawn failed: {e}")
-                empties += 1
-                if empties >= 3 and not started:
-                    return self._relay_unavailable("ffmpeg unavailable")
-                time.sleep(3)
-                continue
-
-            wrote = 0
-            try:
-                while True:
+                if mode == "program":
+                    # Reuse the cached URL first; forcing a fresh resolve on every
+                    # retry hammers TVB's API and is what triggered its TLS rate-limiting.
+                    force = attempt > 1 and attempt % 4 == 1
                     try:
-                        chunk = proc.stdout.read(8192)
-                    except Exception:
-                        break
-                    if not chunk:
-                        break
-                    if not started:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "audio/mpeg")
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        started = True
-                        relay_stat(route, started=1)
-                    wrote += len(chunk)
-                    relay_stat(route, bytes_served=len(chunk))
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                proc.kill()
-                relay_stat(route, closes=1)
-                return
-            finally:
+                        url = get_url(force)
+                    except Exception as e:
+                        print(f"[relay] resolve failed (attempt {attempt}): {e}", flush=True)
+                        relay_stat(route, error=f"resolve failed (attempt {attempt}): {e}")
+                        empties += 1
+                        if empties >= 3 and not started:
+                            return self._relay_unavailable("upstream resolve failed")
+                        time.sleep(3)
+                        continue
+                    hls_opts = ["-live_start_index", "-2"] if ".m3u8" in url else []
+                    src = url
+                else:
+                    # Ad break: classical music, rotating through the folder.
+                    ad_files = load_ad_files() or ad_files
+                    if not ad_files:
+                        mode = "program"
+                        continue
+                    src = ad_files[ad_index % len(ad_files)]
+                    ad_index += 1
+                    hls_opts = []
+
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                    # Some CDNs (881903's edge) 403 ffmpeg's default Lavf/* UA.
+                    "-user_agent", TVB_UA,
+                    *hls_opts,
+                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                    "-rw_timeout", "15000000",
+                    "-protocol_whitelist", "http,https,tcp,tls,crypto,file",
+                    "-i", src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100", "-b:a", "128k",
+                    "-f", "mp3", "pipe:1",
+                ]
                 try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
-                if proc.poll() is None:
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+                    )
+                except Exception as e:
+                    print(f"[relay] ffmpeg spawn failed (attempt {attempt}): {e}", flush=True)
+                    relay_stat(route, error=f"ffmpeg spawn failed: {e}")
+                    empties += 1
+                    if empties >= 3 and not started:
+                        return self._relay_unavailable("ffmpeg unavailable")
+                    time.sleep(3)
+                    continue
+
+                wrote = 0
+                reads = 0
+                try:
+                    while True:
+                        reads += 1
+                        # Swap sources when the watcher flips the mode (checked
+                        # between chunks — no network work on the audio path).
+                        if ads_on and flag["mode"] != mode and reads % 4 == 0:
+                            print(f"[relay] {route}: switching {mode} -> {flag['mode']}", flush=True)
+                            mode = flag["mode"]
+                            break
+                        try:
+                            chunk = proc.stdout.read(8192)
+                        except Exception:
+                            break
+                        if not chunk:
+                            break
+                        if not started:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/mpeg")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            started = True
+                            relay_stat(route, started=1)
+                        wrote += len(chunk)
+                        relay_stat(route, bytes_served=len(chunk))
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
                     proc.kill()
+                    relay_stat(route, closes=1)
+                    return
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        proc.kill()
 
-            if wrote == 0:
-                empties += 1
-                print(f"[relay] upstream produced no audio (attempt {attempt}, empties={empties})", flush=True)
-                if empties >= 3 and not started:
-                    return self._relay_unavailable("upstream produced no audio")
-            else:
-                empties = 0
-            time.sleep(2 if started else 1)
+                if wrote == 0:
+                    empties += 1
+                    print(f"[relay] upstream produced no audio (attempt {attempt}, empties={empties})", flush=True)
+                    if empties >= 3 and not started:
+                        return self._relay_unavailable("upstream produced no audio")
+                else:
+                    empties = 0
+                time.sleep(2 if started else 1)
+        finally:
+            flag["stop"] = True
 
-        if started:
-            relay_stat(route, closes=1)
         if not started:
             return self._relay_unavailable("gave up")
 
+    def _ad_watcher(self, channel, flag):
+        """Background SCTE-35 watcher: flips flag["mode"] between program/ad."""
+        last = None
+        while not flag["stop"]:
+            try:
+                state = tvb_ad_state(channel)
+                if state and state != last:
+                    print(f"[relay] SCTE-35: now in {state}", flush=True)
+                    flag["mode"] = state
+                    last = state
+            except Exception as e:
+                print(f"[relay] ad watcher: {e}", flush=True)
+            for _ in range(10):
+                if flag["stop"]:
+                    return
+                time.sleep(0.5)
     def _relay_unavailable(self, reason):
         """Fail loudly instead of hanging the client on a silent stream."""
         print(f"[relay] unavailable: {reason}", flush=True)
@@ -954,7 +1077,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             ch = (params.get("ch", ["C"])[0] or "C").upper()
             if ch not in ("C", "F"):
                 return self._json({"error": "ch must be C or F"}, 400)
-            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}")
+            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}", channel=ch)
 
         if parsed.path == "/radio/stream":
             raw = params.get("u", [""])[0]
