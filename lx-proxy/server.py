@@ -803,89 +803,6 @@ def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None):
 # --- HTTP Handler ---
 
 
-# ---------------------------------------------------------------------------
-# TVB SCTE-35 ad-break detection + local classical filler (AD_MUSIC_DIR)
-AD_MUSIC_DIR = os.environ.get("AD_MUSIC_DIR", "/app/ad-music")
-
-
-def load_ad_files():
-    try:
-        return [
-            os.path.join(AD_MUSIC_DIR, f)
-            for f in sorted(os.listdir(AD_MUSIC_DIR))
-            if f.lower().endswith((".mp3", ".flac", ".m4a", ".ogg"))
-        ]
-    except Exception:
-        return []
-
-
-_TVB_PLAYLIST_CACHE = {}   # channel -> (audio_url, at)
-
-
-def tvb_audio_playlist_url(channel):
-    """Resolve the audio rendition playlist URL (cached 10 min per channel)."""
-    hit = _TVB_PLAYLIST_CACHE.get(channel)
-    if hit and time.time() - hit[1] < 600:
-        return hit[0]
-    su = tvb_audio_url(channel, force=True)
-    master = http_get(su, timeout=10)
-    match = re.search(r'EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
-    audio_url = urllib.parse.urljoin(su, match.group(1)) if match else su
-    _TVB_PLAYLIST_CACHE[channel] = (audio_url, time.time())
-    return audio_url
-
-
-
-def curl_get(url, timeout=12):
-    """Fetch via curl — the TVB CDN rejects Python urllib's TLS ClientHello
-    (JA3 fingerprinting) while curl passes; ffmpeg is likewise unaffected."""
-    out = subprocess.run(
-        ["curl", "-sL", "--max-time", str(timeout), "-A", TVB_UA, url],
-        capture_output=True, text=True, timeout=timeout + 5,
-    )
-    if out.returncode != 0:
-        raise RuntimeError(f"curl rc={out.returncode}: {out.stderr[:120]}")
-    if not out.stdout:
-        raise RuntimeError("curl returned an empty body")
-    return out.stdout
-
-
-def tvb_ad_state_from_url(su):
-    """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues."""
-    master = curl_get(su)
-    match = re.search(r'EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
-    audio_url = urllib.parse.urljoin(su, match.group(1)) if match else su
-    playlist = curl_get(audio_url)
-
-    now = time.time()
-    starts = {}
-    ends = {}
-    for line in playlist.split("\n"):
-        if not line.startswith("#EXT-X-DATERANGE"):
-            continue
-        rid = re.search(r'ID="([^"]+)"', line)
-        sdate = re.search(r'START-DATE="([^"]+)"', line)
-        dur = re.search(r"(?:^|[ ,])DURATION=([0-9.]+)", line)
-        planned = re.search(r"PLANNED-DURATION=([0-9.]+)", line)
-        if not rid or not sdate:
-            continue
-        try:
-            start = datetime.datetime.fromisoformat(
-                sdate.group(1).replace("Z", "+00:00")
-            ).timestamp()
-        except Exception:
-            continue
-        if "SCTE35-OUT" in line:
-            starts[rid.group(1)] = start
-            ends[rid.group(1)] = start + (float(planned.group(1)) if planned else 120.0)
-        if "SCTE35-IN" in line and dur:
-            ends[rid.group(1)] = start + float(dur.group(1))
-    for rid, start in starts.items():
-        end = ends.get(rid, start)
-        if start - 1 <= now < end + 1:
-            return "ad"
-    return "program"
-
 class LXHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -903,24 +820,18 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _relay_mp3(self, get_url, route="unknown", channel=None):
+    def _relay_mp3(self, get_url, route="unknown"):
         """Serve a continuous MP3 restream of any HLS/ICY URL.
 
         Headers are only sent once the smoothing buffer has audio, so a dead
         upstream yields a 503 instead of "200 OK with silence".
-
-        TVB mode (`channel` set): the audio playlist carries SCTE-35 ad markers
-        (EXT-X-DATERANGE). A watcher thread tracks them; during ad breaks the
-        source switches to local classical music (AD_MUSIC_DIR) and back.
 
         The pump is *smoothed*: a reader thread drains the source (which bursts
         in 8s HLS segments and stalls ~8s at the live edge) into a buffer, and
         the connection thread writes it out at a steady 128 kbps — Lavalink
         never sees the holes.
         """
-        ad_files = load_ad_files() if channel else []
-        ads_on = bool(ad_files)
-        flag = {"mode": "program", "stop": False, "url": None}
+        flag = {"stop": False, "force_next": False, "url": None}
         self._relay_route = route
         relay_stat(route, opens=1)
 
@@ -933,29 +844,19 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         lock = threading.Lock()
         proc_holder = [None]
 
-        def spawn_source():
-            """Spawn ffmpeg for the current mode. Returns the subprocess."""
-            mode = flag["mode"]
-            if mode == "ad":
-                files = load_ad_files()
-                if not files:
-                    flag["mode"] = "program"
-                    return None
-                nonlocal_src = files[ad_index[0] % len(files)]
-                ad_index[0] += 1
-                hls = []
-            else:
-                force = flag.get("force_next", False)
-                flag["force_next"] = False
-                nonlocal_src = get_url(force=force)
-                hls = ["-live_start_index", "-8"] if ".m3u8" in nonlocal_src else []
+        def spawn_program_source():
+            """Spawn ffmpeg on the current (possibly re-resolved) source URL."""
+            force = flag.get("force_next", False)
+            flag["force_next"] = False
+            src = get_url(force=force)
+            hls = ["-live_start_index", "-8"] if ".m3u8" in src else []
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-user_agent", TVB_UA, *hls,
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                 "-rw_timeout", "15000000",
                 "-protocol_whitelist", "http,https,tcp,tls,crypto,file",
-                "-i", nonlocal_src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100",
+                "-i", src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100",
                 "-b:a", "128k", "-f", "mp3", "pipe:1",
             ]
             try:
@@ -965,24 +866,22 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             proc_holder[0] = proc
             return proc
 
-        ad_index = [0]
-
         def reader():
-            """Drain the current source into the buffer, following the mode."""
+            """Drain the current source into the buffer; re-resolve on death."""
             fails = 0
             while not flag["stop"]:
-                mode = flag["mode"]
                 try:
-                    proc = spawn_source()
+                    proc = spawn_program_source()
                 except Exception as e:
                     print(f"[relay] {route}: source spawn failed: {e}", flush=True)
                     relay_stat(route, error=f"source spawn failed: {e}")
                     fails += 1
+                    flag["force_next"] = True
                     time.sleep(2 if fails < 5 else 10)
                     continue
                 while not flag["stop"]:
                     if buf_len[0] > BUF_MAX:
-                        time.sleep(0.2)   # buffer full — the pacer is behind
+                        time.sleep(0.2)
                         continue
                     try:
                         chunk = proc.stdout.read(CHUNK)
@@ -1000,14 +899,10 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     pass
                 if proc.poll() is None:
                     proc.kill()
-                # EOF: in ad mode rotate files; in program mode re-resolve
-                if mode == "ad":
-                    time.sleep(0.5)
-                else:
-                    fails += 1
-                    if fails >= 2:
-                        flag["force_next"] = True
-                    time.sleep(1)
+                fails += 1
+                if fails >= 2:
+                    flag["force_next"] = True
+                time.sleep(1)
 
         reader_thread = threading.Thread(target=reader, daemon=True)
         reader_thread.start()
@@ -1017,7 +912,6 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         last_ts = time.time()
         bucket = 0.0
         quiet_since = time.time()
-        written = 0
 
         try:
             while not flag["stop"]:
@@ -1053,7 +947,6 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     started = True
                     relay_stat(route, started=1)
 
-                written += len(chunk)
                 relay_stat(route, bytes_served=len(chunk))
                 self.wfile.write(chunk)
                 self.wfile.flush()
@@ -1067,39 +960,6 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 proc.kill()
             if not started:
                 return self._relay_unavailable("upstream produced no audio")
-
-    def _ad_watcher(self, channel, flag):
-        """Background SCTE-35 watcher: flips flag["mode"] between program/ad.
-
-        Reuses the signed URL ffmpeg is already pulling (no API hammering); a
-        fresh URL is minted only after repeated failures (expiry/403).
-        """
-        fails = 0
-        while not flag["stop"]:
-            try:
-                url = flag.get("url")
-                if not url:
-                    url = tvb_audio_url(channel, force=True)
-                    flag["url"] = url
-                state = tvb_ad_state_from_url(url)
-                fails = 0
-                if state != flag["mode"]:
-                    print(f"[relay] SCTE-35: now in {state}", flush=True)
-                    flag["mode"] = state
-            except Exception as e:
-                fails += 1
-                print(f"[relay] ad watcher ({fails}): {e}", flush=True)
-                if fails >= 4:
-                    try:
-                        flag["url"] = tvb_audio_url(channel, force=True)
-                        print("[relay] ad watcher: refreshed signed URL", flush=True)
-                    except Exception as e2:
-                        print(f"[relay] ad watcher refresh failed: {e2}", flush=True)
-                    fails = 0
-            for _ in range(10):
-                if flag["stop"]:
-                    return
-                time.sleep(0.5)
 
     def _relay_unavailable(self, reason):
         """Fail loudly instead of hanging the client on a silent stream."""
@@ -1137,7 +997,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             ch = (params.get("ch", ["C"])[0] or "C").upper()
             if ch not in ("C", "F"):
                 return self._json({"error": "ch must be C or F"}, 400)
-            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}", channel=ch)
+            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}")
 
         if parsed.path == "/radio/stream":
             raw = params.get("u", [""])[0]
