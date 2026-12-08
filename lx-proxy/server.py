@@ -805,10 +805,14 @@ def _new_route_stats():
         "last_ok": None,
         "last_error": None,
         "last_error_at": None,
+        "mode": "program",
+        "track": None,
+        "switched_at": None,
     }
 
 
-def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None):
+def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None,
+               mode=None, track=None):
     now = time.time()
     with RELAY_STATS_LOCK:
         st = RELAY_STATS.setdefault(route, _new_route_stats())
@@ -825,6 +829,11 @@ def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None):
         if error is not None:
             st["last_error"] = str(error)[:300]
             st["last_error_at"] = now
+        if mode is not None and st.get("mode") != mode:
+            st["mode"] = mode
+            st["switched_at"] = now
+        if track is not None:
+            st["track"] = track
 
 
 # --- HTTP Handler ---
@@ -989,6 +998,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 files = load_ad_files()
                 if files:
                     src = files[flag.get("ad_index", 0) % len(files)]
+                    flag["ad_track"] = os.path.basename(src)
                     flag["ad_index"] = flag.get("ad_index", 0) + 1
                     hls = []
                     force = False
@@ -1068,6 +1078,11 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                         buf_len[0] = 0
                     mode_seen = flag["mode"]
                     fails = 0
+                    relay_stat(
+                        route,
+                        mode=mode_seen,
+                        track=flag.get("ad_track") if mode_seen == "ad" else None,
+                    )
                     print(f"[relay] {route}: switched to {mode_seen} (buffer cleared)", flush=True)
                     continue
                 if flag["mode"] == "ad":

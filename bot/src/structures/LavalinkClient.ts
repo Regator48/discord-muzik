@@ -7,6 +7,7 @@ import {
 } from "lavalink-client";
 import { autoPlayFunction, requesterTransformer } from "../utils/functions/player";
 import { retuneStation } from "../utils/HkRadio";
+import { startTvbAdNotice } from "../utils/TvbAdNotice";
 import { forceVoiceRejoin } from "../utils/VoiceStateCache";
 import type Lavamusic from "./Lavamusic";
 import logger from "./Logger";
@@ -65,6 +66,7 @@ export default class LavalinkClient extends LavalinkManager {
 			},
 		});
 		this.client = client;
+		startTvbAdNotice(client);
 
 		// Live radio self-heal: a dropped HLS edge fires trackError/trackStuck,
 		// so re-tune the same station instead of ending the session.
