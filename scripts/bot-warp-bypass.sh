@@ -1,47 +1,38 @@
 #!/usr/bin/env bash
-# Exempt the bot's containers (music-bot, lavalink, lx-proxy) from the Cloudflare
-# WARP tunnel. Discord's voice media is Cloudflare-fronted; WARP captures all
-# traffic to it (table 65743) and the voice UDP dies silently ("no sound").
+# Exempt the bot's containers from the Cloudflare WARP tunnel — per service:
 #
-# Mechanism: WARP's own split-tunnel mark. Packets marked 0x100cf are excluded
-# from the tunnel by WARP's own ip rule ("not fwmark 0x100cf lookup 65743") and
-# egress via the physical NIC. We set that mark on packets coming from the
-# bot containers' cgroups (iptables -m cgroup --path), so ONLY the bot bypasses
-# WARP — the rest of the system keeps the tunnel.
+#   music-bot + lavalink  -> DIRECT (home IP): Discord voice UDP must not be
+#                            WARP'd (voice media is Cloudflare-fronted; WARP
+#                            swallowed it -> silent voice).
+#   lx-proxy              -> VIA WARP: TVB's CDN 403s the home IP but accepts
+#                            the WARP egress.
 #
-# Re-applies every minute (docker recreates change the cgroup path).
+# Mechanism: source policy routing (ip rule priority 49/50, above WARP's
+# 97/4999) + MASQUERADE for the WARP-routed container, plus accept rules in
+# WARP's own nftables firewall (which has policy drop on output/input).
 #
-# Source-based policy routing: the botnet subnet (172.31.0.0/24) always uses
-# the main table (direct egress via the physical NIC), so the bot's traffic —
-# including lavalink's voice UDP — never enters the WARP tunnel. Rule priority
-# 99 sits above WARP's 4999/5270. Re-applied at boot by the systemd unit.
-if ! ip rule show | grep -q "priority 99 from 172.31.0.0/24"; then
-  ip rule add priority 99 from 172.31.0.0/24 lookup main && echo "ip rule: 172.31.0.0/24 -> main"
-fi
-#
-# Containers now run on the `botnet` docker bridge (NOT host networking), so
-# their traffic is FORWARDED by the host. WARP's ip rules would capture
-# forwarded traffic too (rule 4999: unmarked -> table 65743), so mark it in
-# PREROUTING on the botnet bridge with WARP's own bypass mark.
-BOTNET_IF=$(ip link | grep -F "br-$(docker network inspect ${COMPOSE_PROJECT_NAME:-discord-bot}_botnet -f '{{.Id}}' | cut -c1-12)" | cut -d: -f2 | tr -d ' ' | head -1)
-if [[ -n ${BOTNET_IF:-} ]]; then
-  if ! iptables -t mangle -C PREROUTING -i "$BOTNET_IF" -j MARK --set-xmark $MARK/0xffffffff 2>/dev/null; then
-    iptables -t mangle -A PREROUTING -i "$BOTNET_IF" -j MARK --set-xmark $MARK/0xffffffff \
-      && echo "PREROUTING marked on $BOTNET_IF"
-  fi
-  if ! ip6tables -t mangle -C PREROUTING -i "$BOTNET_IF" -j MARK --set-xmark $MARK/0xffffffff 2>/dev/null; then
-    ip6tables -t mangle -A PREROUTING -i "$BOTNET_IF" -j MARK --set-xmark $MARK/0xffffffff
-  fi
-fi
+# Re-applied every minute + at boot: container IPs change on recreation and
+# warp-svc rewrites its rules on reconnect.
 set -u
-CONTAINERS="${BOT_WARP_BYPASS_CONTAINERS:-music-bot lavalink lx-proxy}"
 MARK="0x100cf"
+GUILD_NET="172.31.0.0/24"
 
+# --- 1) botnet subnet -> direct egress (music-bot + lavalink voice) ---------
+if ! ip rule show | grep -q "priority 50 from $GUILD_NET"; then
+  ip rule add priority 50 from $GUILD_NET lookup main && echo "ip rule: $GUILD_NET -> main"
+fi
 
-# WARP's own nftables firewall has policy drop on output/input and only
-# accepts traffic through the tunnel. Let the marked (bot) packets out and
-# let their replies back in. warp-svc rewrites this table on reconnects, so
-# the timer re-adds these every run.
+# --- 2) lx-proxy -> WARP (TVB requires the WARP egress) ----------------------
+LXIP=$(docker inspect lx-proxy -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null)
+if [[ -n ${LXIP:-} ]]; then
+  ip rule del priority 49 2>/dev/null || true
+  ip rule add priority 49 from $LXIP lookup 65743 2>/dev/null \
+    && echo "ip rule: $LXIP -> WARP (TVB)"
+  iptables -t nat -C POSTROUTING -s "$LXIP/32" -o CloudflareWARP -j MASQUERADE 2>/dev/null ||
+    iptables -t nat -A POSTROUTING -s "$LXIP/32" -o CloudflareWARP -j MASQUERADE
+fi
+
+# --- 3) let the marked/returning traffic through WARP's own firewall --------
 if command -v nft >/dev/null; then
   if ! nft list chain inet cloudflare-warp output 2>/dev/null | grep -q "meta mark 0x100cf"; then
     nft insert rule inet cloudflare-warp output meta mark 0x100cf accept \
@@ -52,19 +43,3 @@ if command -v nft >/dev/null; then
       && echo "nft: input accept for established"
   fi
 fi
-
-applied=0
-for c in $CONTAINERS; do
-  pid=$(docker inspect -f '{{.State.Pid}}' "$c" 2>/dev/null) || continue
-  [[ -z $pid || $pid == 0 ]] && continue
-  path=$(awk 'NR==FNR{next} {sub(/^0::/,""); print; exit}' /dev/null "$(cat /proc/$pid/cgroup | tail -1)" 2>/dev/null)
-  path=$(tail -1 "/proc/$pid/cgroup" | sed 's/^0:://')
-  [[ -z $path ]] && continue
-  for cmd in iptables ip6tables; do
-    if ! $cmd -t mangle -C OUTPUT -m cgroup --path "$path" -j MARK --set-xmark $MARK/0xffffffff 2>/dev/null; then
-      $cmd -t mangle -A OUTPUT -m cgroup --path "$path" -j MARK --set-xmark $MARK/0xffffffff && applied=$((applied+1)) \
-        && echo "marked $c ($path)"
-    fi
-  done
-done
-(( applied == 0 )) && echo "bypass rules already in place"
