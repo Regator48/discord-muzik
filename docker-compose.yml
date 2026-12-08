@@ -27,6 +27,8 @@ services:
       - ./ad-music:/app/ad-music:ro
     env_file:
       - ./lx-proxy/.env
+    environment:
+      - TZ=Asia/Hong_Kong
 
   ytdlp-proxy:
     build:
@@ -53,6 +55,7 @@ services:
       - bot-data:/app/data
     environment:
       - DATABASE_URL=file:/app/data/lavamusic.db
+      - TZ=Asia/Hong_Kong
       - YTDLP_PROXY=http://ytdlp-proxy:4567
       - LX_PROXY_URL=http://lx-proxy:4568
     depends_on:

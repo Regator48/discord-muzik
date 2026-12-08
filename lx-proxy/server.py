@@ -633,6 +633,33 @@ def xinghai_netease_playlist(playlist_id):
 
 
 
+COOKIE_JAR = "/tmp/tvb-cookies.txt"
+
+
+def curl_get(url, timeout=12, headers=None, with_url=False):
+    """Fetch a URL with curl (Python's TLS gets JA3-rejected by TVB's edge)."""
+    # A cookie jar is required: the master 302-redirects to a per-session URL
+    # and the audio playlist is only served when the session cookies are sent.
+    cmd = ["curl", "-sSL", "--max-time", str(timeout), "-A", TVB_UA,
+           "-c", COOKIE_JAR, "-b", COOKIE_JAR]
+    for h in headers or []:
+        cmd += ["-H", h]
+    cmd.append(url)
+    if with_url:
+        cmd += ["-w", "\n__URL__%{url_effective}"]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+    if out.returncode != 0:
+        raise RuntimeError(f"curl failed ({out.returncode}): {out.stderr.strip()[:120]}")
+    body = out.stdout
+    eff = url
+    if with_url:
+        body, sep, eff = body.rpartition("\n__URL__")
+        if not sep:
+            body, eff = out.stdout, url
+    # An empty body is fine: the caller falls back to "program".
+    return (body, eff) if with_url else body
+
+
 def http_get_retry(url, timeout=12, attempts=3, backoff=2.0):
     """GET with retries — gdstudio/xinghai intermittently answers 503."""
     last = None
@@ -827,9 +854,11 @@ def tvb_audio_playlist_url(channel):
     if hit and time.time() - hit[1] < 600:
         return hit[0]
     su = tvb_audio_url(channel, force=True)
-    master = http_get(su, timeout=10)
+    master, eff = curl_get(su, timeout=10, with_url=True)
     match = re.search(r'EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
-    audio_url = urllib.parse.urljoin(su, match.group(1)) if match else su
+    # Resolve against the redirect target: TVB 302s to a per-session URL and
+    # the audio playlist only exists under that session path.
+    audio_url = urllib.parse.urljoin(eff, match.group(1)) if match else eff
     _TVB_PLAYLIST_CACHE[channel] = (audio_url, time.time())
     return audio_url
 
@@ -837,7 +866,7 @@ def tvb_audio_playlist_url(channel):
 def tvb_ad_state(channel):
     """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues."""
     audio_url = tvb_audio_playlist_url(channel)
-    playlist = http_get_retry(audio_url, timeout=10, attempts=2)
+    playlist = curl_get(audio_url, timeout=10)
 
     now = time.time()
     starts = {}
@@ -864,7 +893,7 @@ def tvb_ad_state(channel):
             ends[rid.group(1)] = start + float(dur.group(1))
     for rid, start in starts.items():
         end = ends.get(rid, start)
-        if start - 1 <= now < end + 1:
+        if start - 2 <= now < end + 1.5:
             return "ad"
     return "program"
 
@@ -914,10 +943,12 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                             last = stt
                     except Exception as e:
                         print(f"[relay] {route}: ad watcher: {e}", flush=True)
-                    for _ in range(10):
-                        if flag["stop"]:
-                            return
-                        time.sleep(0.5)
+                    # Poll fast: the ad window is only ~60-120 s and the HLS
+                    # playlist updates every ~6 s, so a slow poll leaves the
+                    # head/tail of the break uncovered.
+                    if flag["stop"]:
+                        return
+                    time.sleep(1.5)
             threading.Thread(target=_ad_watch, daemon=True).start()
             print(f"[relay] {route}: ad replacement active ({len(ad_files)} tracks)", flush=True)
 
@@ -925,7 +956,10 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         # TCP backpressure; feeding it exactly 1x starves the decoder every few
         # frames, which makes Koe emit silence frames + speaking 0/1 toggles and
         # Discord rate-limits the voice gateway (4021).
-        RATE = 32000            # bytes/s of paced output (256 kbps = 2x realtime)
+        RATE = 4_000_000        # effectively unpaced: Lavaplayer buffers (bufferDurationMs)
+                                # and TCP backpressure paces us. Any sleep-based pacing
+                                # leaves only ~0.1 s queued, the decoder starves ~1x/s and
+                                # Koe re-announces speaking, which rate-limits the gateway.
         BURST_MAX = 32768       # max token bucket (2 s of catch-up)
         CHUNK = 4096
         BUF_MAX = 2_000_000     # ~2 MB smoothing buffer cap
@@ -1013,6 +1047,11 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     mode_seen = flag["mode"]
                     fails = 0
                     print(f"[relay] {route}: switched to {mode_seen} (buffer cleared)", flush=True)
+                    continue
+                if flag["mode"] == "ad":
+                    # A finished ad track is expected: rotate to the next one
+                    # immediately (the old 1 s sleep left a silent hole in the
+                    # middle of the ad break).
                     continue
                 fails += 1
                 if fails >= 2:
