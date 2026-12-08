@@ -12,6 +12,7 @@ services:
       # lavalink/Lavalink-4.2.2-original.jar
       - ./lavalink/Lavalink.jar:/opt/Lavalink/Lavalink.jar:ro
     environment:
+      - TZ=Asia/Hong_Kong
       - _JAVA_OPTIONS=-Xmx2G
       - SERVER_PORT=2333
 
