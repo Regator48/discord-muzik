@@ -803,6 +803,72 @@ def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None):
 # --- HTTP Handler ---
 
 
+# ---------------------------------------------------------------------------
+# TVB SCTE-35 ad-break detection + local music filler (AD_MUSIC_DIR)
+# ---------------------------------------------------------------------------
+AD_MUSIC_DIR = os.environ.get("AD_MUSIC_DIR", "/app/ad-music")
+_TVB_PLAYLIST_CACHE = {}   # channel -> (audio_url, at)
+
+
+def load_ad_files():
+    try:
+        return [
+            os.path.join(AD_MUSIC_DIR, f)
+            for f in sorted(os.listdir(AD_MUSIC_DIR))
+            if f.lower().endswith((".mp3", ".flac", ".m4a", ".ogg", ".aac", ".wav"))
+        ]
+    except Exception:
+        return []
+
+
+def tvb_audio_playlist_url(channel):
+    """Resolve the audio rendition playlist URL (cached 10 min per channel)."""
+    hit = _TVB_PLAYLIST_CACHE.get(channel)
+    if hit and time.time() - hit[1] < 600:
+        return hit[0]
+    su = tvb_audio_url(channel, force=True)
+    master = http_get(su, timeout=10)
+    match = re.search(r'EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
+    audio_url = urllib.parse.urljoin(su, match.group(1)) if match else su
+    _TVB_PLAYLIST_CACHE[channel] = (audio_url, time.time())
+    return audio_url
+
+
+def tvb_ad_state(channel):
+    """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues."""
+    audio_url = tvb_audio_playlist_url(channel)
+    playlist = http_get_retry(audio_url, timeout=10, attempts=2)
+
+    now = time.time()
+    starts = {}
+    ends = {}
+    for line in playlist.split("\n"):
+        if not line.startswith("#EXT-X-DATERANGE"):
+            continue
+        rid = re.search(r'ID="([^"]+)"', line)
+        sdate = re.search(r'START-DATE="([^"]+)"', line)
+        dur = re.search(r"(?:^|[ ,])DURATION=([0-9.]+)", line)
+        planned = re.search(r"PLANNED-DURATION=([0-9.]+)", line)
+        if not rid or not sdate:
+            continue
+        try:
+            start = datetime.datetime.fromisoformat(
+                sdate.group(1).replace("Z", "+00:00")
+            ).timestamp()
+        except Exception:
+            continue
+        if "SCTE35-OUT" in line:
+            starts[rid.group(1)] = start
+            ends[rid.group(1)] = start + (float(planned.group(1)) if planned else 120.0)
+        if "SCTE35-IN" in line and dur:
+            ends[rid.group(1)] = start + float(dur.group(1))
+    for rid, start in starts.items():
+        end = ends.get(rid, start)
+        if start - 1 <= now < end + 1:
+            return "ad"
+    return "program"
+
+
 class LXHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -820,7 +886,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _relay_mp3(self, get_url, route="unknown"):
+    def _relay_mp3(self, get_url, route="unknown", channel=None):
         """Serve a continuous MP3 restream of any HLS/ICY URL.
 
         Headers are only sent once the smoothing buffer has audio, so a dead
@@ -831,11 +897,35 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         the connection thread writes it out at a steady 128 kbps — Lavalink
         never sees the holes.
         """
-        flag = {"stop": False, "force_next": False, "url": None}
+        flag = {"stop": False, "force_next": False, "mode": "program", "ad_index": 0}
         self._relay_route = route
         relay_stat(route, opens=1)
 
-        RATE = 16000            # bytes/s of paced output (128 kbps)
+        ad_files = load_ad_files() if channel else []
+        if ad_files and channel:
+            def _ad_watch():
+                last = None
+                while not flag["stop"]:
+                    try:
+                        stt = tvb_ad_state(channel)
+                        if stt and stt != last:
+                            print(f"[relay] {route}: SCTE-35 now {stt}", flush=True)
+                            flag["mode"] = stt
+                            last = stt
+                    except Exception as e:
+                        print(f"[relay] {route}: ad watcher: {e}", flush=True)
+                    for _ in range(10):
+                        if flag["stop"]:
+                            return
+                        time.sleep(0.5)
+            threading.Thread(target=_ad_watch, daemon=True).start()
+            print(f"[relay] {route}: ad replacement active ({len(ad_files)} tracks)", flush=True)
+
+        # Deliver at 2x realtime. Lavaplayer buffers (bufferDurationMs) and applies
+        # TCP backpressure; feeding it exactly 1x starves the decoder every few
+        # frames, which makes Koe emit silence frames + speaking 0/1 toggles and
+        # Discord rate-limits the voice gateway (4021).
+        RATE = 32000            # bytes/s of paced output (256 kbps = 2x realtime)
         BURST_MAX = 32768       # max token bucket (2 s of catch-up)
         CHUNK = 4096
         BUF_MAX = 2_000_000     # ~2 MB smoothing buffer cap
@@ -846,11 +936,21 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         proc_holder = [None]
 
         def spawn_program_source():
-            """Spawn ffmpeg on the current (possibly re-resolved) source URL."""
-            force = flag.get("force_next", False)
-            flag["force_next"] = False
-            src = get_url(force=force)
-            hls = ["-live_start_index", "-8"] if ".m3u8" in src else []
+            """Spawn ffmpeg on the source for the current mode (program or ad)."""
+            if flag["mode"] == "ad":
+                files = load_ad_files()
+                if files:
+                    src = files[flag.get("ad_index", 0) % len(files)]
+                    flag["ad_index"] = flag.get("ad_index", 0) + 1
+                    hls = []
+                    force = False
+                else:
+                    flag["mode"] = "program"
+            if flag["mode"] == "program":
+                force = flag.get("force_next", False)
+                flag["force_next"] = False
+                src = get_url(force=force)
+                hls = ["-live_start_index", "-8"] if ".m3u8" in src else []
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-user_agent", TVB_UA, *hls,
@@ -880,7 +980,10 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     flag["force_next"] = True
                     time.sleep(2 if fails < 5 else 10)
                     continue
+                mode_seen = flag["mode"]
                 while not flag["stop"]:
+                    if flag["mode"] != mode_seen:
+                        break
                     if buf_len[0] > BUF_MAX:
                         time.sleep(0.2)
                         continue
@@ -900,6 +1003,17 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     pass
                 if proc.poll() is None:
                     proc.kill()
+                if flag["mode"] != mode_seen:
+                    # Drop everything already buffered for the old mode: the
+                    # 2 MB buffer would otherwise play the ads (or the music)
+                    # for another two minutes after the switch.
+                    with lock:
+                        buf.clear()
+                        buf_len[0] = 0
+                    mode_seen = flag["mode"]
+                    fails = 0
+                    print(f"[relay] {route}: switched to {mode_seen} (buffer cleared)", flush=True)
+                    continue
                 fails += 1
                 if fails >= 2:
                     flag["force_next"] = True
@@ -1003,7 +1117,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             ch = (params.get("ch", ["C"])[0] or "C").upper()
             if ch not in ("C", "F"):
                 return self._json({"error": "ch must be C or F"}, 400)
-            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}")
+            return self._relay_mp3(lambda force: tvb_audio_url(ch, force=force), route=f"tvb:{ch}", channel=ch)
 
         if parsed.path == "/radio/stream":
             raw = params.get("u", [""])[0]
