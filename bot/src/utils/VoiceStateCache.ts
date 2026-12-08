@@ -94,3 +94,30 @@ export function replayVoiceUpdate(client: Lavamusic, guildId: string): void {
 		client.manager.sendRawData({ t: "VOICE_STATE_UPDATE", d: entry.state } as never);
 	}
 }
+
+/**
+ * Join a voice channel the safe way: if Discord still thinks the bot is in a
+ * voice channel, leave first and WAIT until the gateway confirms the bot is
+ * gone. Re-joining too early makes Discord reuse the dying voice session; the
+ * voice server then answers the IDENTIFY with 4006 and the bot stays silent.
+ * Returns true if a cold leave was performed.
+ */
+export async function coldVoiceJoin(client: Lavamusic, guildId: string): Promise<boolean> {
+	const voiceStateOfBot = () =>
+		client.guilds.cache.get(guildId)?.voiceStates.cache.get(client.user!.id)?.channelId ?? null;
+	if (!voiceStateOfBot()) return false;
+	console.log(
+		`[voice] cold join: leaving ${voiceStateOfBot()} and waiting for the gateway to confirm`,
+	);
+	clearZombieVoice(client, guildId);
+	const deadline = Date.now() + 8000;
+	while (Date.now() < deadline) {
+		if (!voiceStateOfBot()) break;
+		await new Promise((r) => setTimeout(r, 150));
+	}
+	// Discord's voice backend tears the media session down slightly after the
+	// gateway state clears; give it a moment before negotiating a new one.
+	await new Promise((r) => setTimeout(r, 2000));
+	console.log(`[voice] cold join: left=${!voiceStateOfBot()}, rejoining now`);
+	return true;
+}

@@ -9,4 +9,6 @@ COPY server.py .
 
 EXPOSE 4568
 
+ENV PYTHONUNBUFFERED=1
+
 CMD ["python3", "server.py"]

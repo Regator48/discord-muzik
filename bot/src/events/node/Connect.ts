@@ -4,6 +4,7 @@ import logger from "../../structures/Logger";
 import { LavamusicEventType } from "../../types/events";
 import { LOG_LEVEL } from "../../types/log";
 import { sendLog } from "../../utils/BotLog";
+import { coldVoiceJoin } from "../../utils/VoiceStateCache";
 export default class Connect extends Event {
 	constructor(client: Lavamusic, file: string) {
 		super(client, file, {
@@ -39,7 +40,10 @@ export default class Connect extends Event {
 							selfDeaf: true,
 							selfMute: false,
 						});
-						if (!player.connected) await player.connect();
+						if (!player.connected) {
+							await coldVoiceJoin(this.client, guild.id);
+							await player.connect();
+						}
 					} catch (error) {
 						logger.error(`Failed to create queue for guild ${guild.id}: ${error}`);
 					}

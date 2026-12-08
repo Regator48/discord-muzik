@@ -836,6 +836,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         relay_stat(route, opens=1)
 
         RATE = 16000            # bytes/s of paced output (128 kbps)
+        BURST_MAX = 32768       # max token bucket (2 s of catch-up)
         CHUNK = 4096
         BUF_MAX = 2_000_000     # ~2 MB smoothing buffer cap
 
@@ -930,13 +931,18 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 quiet_since = time.time()
 
                 now = time.time()
-                bucket = min(bucket + (now - last_ts) * RATE, 65536)
-                last_ts = now
+                bucket = min(bucket + (now - last_ts) * RATE, BURST_MAX)
                 if bucket < len(chunk):
+                    # Sleep only the deficit, then re-anchor the clock at the
+                    # moment we actually resume: otherwise the slept interval is
+                    # credited as new tokens on the next pass and the relay ends
+                    # up pumping ~2x realtime.
                     time.sleep((len(chunk) - bucket) / RATE)
                     bucket = 0.0
+                    last_ts = time.time()
                 else:
                     bucket -= len(chunk)
+                    last_ts = now
 
                 if not started:
                     self.send_response(200)

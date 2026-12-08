@@ -90,6 +90,41 @@ export default class LavalinkClient extends LavalinkManager {
 		// the radio dies silently when an upstream relay closes.
 		this.on("queueEnd", (player) => retuneStation(this.client, player));
 
+		// Lavalink reports the *real* voice state on every playerUpdate. When the
+		// voice socket dies (Discord closes it with 4006 after a gateway voice
+		// session changes), the track keeps "playing" into a dead UDP socket —
+		// the exact symptom of a few seconds of audio then silence. Nothing else
+		// re-negotiates the handshake, so do it here: leave + re-join, which makes
+		// Discord issue a fresh token, then Lavalink reconnects the voice socket.
+		const voiceDownTicks = new Map<string, number>();
+		this.on("playerUpdate", (_oldPlayer, player) => {
+			const state = player.get<{ key: string; tunedAt: number }>("fm");
+			if (!state || !player.voiceChannelId || !player.queue.current) {
+				voiceDownTicks.delete(player.guildId);
+				return;
+			}
+			if (player.connected) {
+				voiceDownTicks.delete(player.guildId);
+				return;
+			}
+			// Give a fresh tune time to finish its own handshake first.
+			if (Date.now() - (state.tunedAt ?? 0) < 20_000) return;
+			const ticks = (voiceDownTicks.get(player.guildId) ?? 0) + 1;
+			voiceDownTicks.set(player.guildId, ticks);
+			if (ticks % 3 !== 0) return; // ~15 s of continuous loss between attempts
+			if (ticks > 18) {
+				logger.error(
+					`[voice] ${player.guildId}: voice socket still down after 6 re-handshakes — giving up`,
+				);
+				voiceDownTicks.delete(player.guildId);
+				return;
+			}
+			logger.warn(
+				`[voice] ${player.guildId}: voice socket is down while playing — forcing re-handshake (${ticks / 3}/6)`,
+			);
+			forceVoiceRejoin(this.client, player);
+		});
+
 		// Node WS flaps (1006) wipe the voice session while the track stays
 		// loaded. Heal: any loaded player that lost its voice token gets a
 		// gateway-level leave+re-join so Discord re-sends the handshake.

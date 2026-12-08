@@ -29,7 +29,7 @@ import {
 	Speak,
 	ViewChannel,
 } from "../../utils/Permissions";
-import { clearZombieVoice } from "../../utils/VoiceStateCache";
+import { coldVoiceJoin } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
 
@@ -188,11 +188,13 @@ export default class FmRadio extends Command {
 			});
 		}
 		// Discord won't re-send VOICE_SERVER_UPDATE for a re-join to a channel the
-		// bot already holds a (stale) voice session in — clear it first so the
-		// join below establishes a FRESH voice session with a new token.
-		clearZombieVoice(client, ctx.guild.id);
-		await new Promise((r) => setTimeout(r, 350));
-		if (!player.connected) await player.connect();
+		// bot already holds a voice session in — so when we hold a session that is
+		// not actually live, drop it first and let the join below negotiate a
+		// FRESH token. A healthy connection is left untouched (no extra joins).
+		if (!player.connected) {
+			await coldVoiceJoin(client, ctx.guild.id);
+			await player.connect();
+		}
 		logger.info(
 			`[FM] ${station.key}: connect() done, connected=${player.connected}, vc=${player.voiceChannelId}`,
 		);
