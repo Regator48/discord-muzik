@@ -29,7 +29,7 @@ import {
 	Speak,
 	ViewChannel,
 } from "../../utils/Permissions";
-import { forceVoiceRejoin, replayVoiceUpdate } from "../../utils/VoiceStateCache";
+import { replayVoiceUpdate } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
 
@@ -194,9 +194,8 @@ export default class FmRadio extends Command {
 			`[FM] ${station.key}: post-connect voice token: ${player.voice?.token ? "present" : "MISSING"}`,
 		);
 		if (!player.voice?.token) {
-			forceVoiceRejoin(client, player);
-			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 1500);
-			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 4000);
+			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 800);
+			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 2500);
 		}
 		logger.info(
 			`[FM] ${station.key}: connect() done, connected=${player.connected}, vc=${player.voiceChannelId}`,

@@ -26,7 +26,7 @@ import {
 	qualityLine,
 	type SpotifyItem,
 } from "../../utils/ProxyStream";
-import { forceVoiceRejoin, replayVoiceUpdate } from "../../utils/VoiceStateCache";
+import { replayVoiceUpdate } from "../../utils/VoiceStateCache";
 
 const YT_PLAYLIST_RE = /(?:youtube\.com|youtu\.be)\/.*[?&]list=([a-zA-Z0-9_-]+)/;
 const SPOTIFY_RE = /open\.spotify\.com\/(?:playlist|album|track)\//i;
@@ -311,7 +311,6 @@ export default class Play extends Command {
 
 		if (!player.connected) await player.connect();
 		if (!player.voice?.token) {
-			forceVoiceRejoin(client, player);
 			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 1500);
 		}
 

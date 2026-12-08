@@ -121,7 +121,8 @@ for s in "${SVCS[@]}"; do
 done
 chk() { local name=$1 url=$2; shift 2; local code; code=$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 "$@" "$url" || echo 000)
   [[ $code == 200 ]] && ok "$name -> 200" || { warn "$name -> $code"; fail=1; }; }
-has lx-proxy && chk 'lx-proxy: GET /health' http://172.31.0.3:4568/health
+has lx-proxy && { LXIP=$(docker inspect lx-proxy -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null);
+  chk "lx-proxy: GET /health ($LIP)" "http://$LIP:4568/health"; }
 has lavalink && chk 'lavalink: GET /v4/info (auth)' http://127.0.0.1:2333/v4/info -H "Authorization: $LAVALINK_AUTH"
 
 step 'Summary'

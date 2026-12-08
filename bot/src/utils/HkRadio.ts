@@ -3,6 +3,7 @@ import type Lavamusic from "../structures/Lavamusic";
 import logger from "../structures/Logger";
 import { type CrChannel, resolve881 } from "./Radio881";
 import { resolveTvb, type TvbChannel } from "./RadioTvb";
+import { forceVoiceRejoin } from "./VoiceStateCache";
 
 export type HkGroup = "RTHK" | "881903" | "Metro" | "TVB";
 
@@ -400,6 +401,32 @@ export async function tuneStation(
 	return { ok: false, error: "All stream URLs for this station failed to load." };
 }
 
+/**
+ * If the voice handshake didn't complete (stale session, WS flap, channel
+ * change), the track sits queued with no voice. Force a gateway-level
+ * leave+re-join so Discord re-sends the handshake, then nudge playback.
+ * Runs 2.5 s after the tune so the normal handshake gets the first chance.
+ */
+export function scheduleVoiceRecovery(client: Lavamusic, player: Player): void {
+	if (player.voice?.token) return;
+	setTimeout(async () => {
+		try {
+			if (player.voice?.token || !player.voiceChannelId) return;
+			logger.warn(`[FM] ${player.guildId}: no voice token after join — forcing voice re-handshake`);
+			forceVoiceRejoin(client, player);
+			await new Promise((r) => setTimeout(r, 1500));
+			if (!player.playing && player.queue.current) {
+				await player.play({ paused: false });
+				logger.info(`[FM] ${player.guildId}: playback nudged after voice re-handshake`);
+			}
+		} catch (error) {
+			logger.warn(
+				`[FM] voice recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}, 2500);
+}
+
 /** Stop the radio without leaving the voice channel. */
 export async function stopRadio(player: Player): Promise<void> {
 	player.set("fm", null);
@@ -486,6 +513,7 @@ export function retuneStation(client: Lavamusic, player: Player): void {
 				player.playing = false;
 				await player.queue.add(track);
 				if (!player.queue.current) await player.play({ paused: false });
+				scheduleVoiceRecovery(client, player);
 				player.set("fm", {
 					key: station.key,
 					urls,
