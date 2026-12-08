@@ -27,3 +27,7 @@ dist/
 *.bak
 lavalink/application.yml.*
 backups/
+
+# locally built Lavalink jar (91MB)
+lavalink/Lavalink.jar
+lavalink/Lavalink-4.2.2-original.jar

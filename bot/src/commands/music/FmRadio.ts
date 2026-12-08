@@ -193,6 +193,7 @@ export default class FmRadio extends Command {
 		// FRESH token. A healthy connection is left untouched (no extra joins).
 		// Follow the invoker: an existing player may be parked in another channel
 		// (e.g. the 24/7 channel), and r!fm must play where the user actually is.
+		let moved = false;
 		if (player.voiceChannelId && player.voiceChannelId !== memberVoiceChannel.id) {
 			logger.info(
 				`[FM] moving player ${player.voiceChannelId} -> ${memberVoiceChannel.id} for ${ctx.guild.id}`,
@@ -202,8 +203,11 @@ export default class FmRadio extends Command {
 				selfDeaf: true,
 				selfMute: false,
 			});
+			moved = true;
 		}
-		if (!player.connected) {
+		// A move already minted a fresh voice session; leave+rejoin right after it
+		// would invalidate that session (4006).
+		if (!moved && !player.connected) {
 			await coldVoiceJoin(client, ctx.guild.id);
 			await player.connect();
 		}

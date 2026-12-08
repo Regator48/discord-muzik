@@ -1,9 +1,46 @@
 import { type ClientOptions, GatewayIntentBits, Options, Sweepers } from "discord.js";
 import { env } from "./env";
 import Lavamusic from "./structures/Lavamusic";
+import logger from "./structures/Logger";
 import { setupAntiCrash } from "./utils/ProcessHandlers";
 
 const { MessageContent, GuildVoiceStates, GuildMessages, Guilds } = GatewayIntentBits;
+
+/**
+ * Graceful shutdown: leave voice channels on purpose. An abrupt exit leaves an
+ * orphaned voice session on Discord's side; Discord then keeps recycling that
+ * dead session's token on every new join and the voice server answers 4006
+ * ("Session is no longer valid") forever.
+ */
+function registerShutdown(client: Lavamusic): void {
+	let done = false;
+	const shutdown = async (signal: string) => {
+		if (done) return;
+		done = true;
+		logger.warn(`[process] ${signal} received — leaving voice channels cleanly`);
+		try {
+			const players = [...(client.manager?.players?.values() ?? [])];
+			await Promise.race([
+				Promise.allSettled(
+					players.map((player) =>
+						Promise.resolve(player?.disconnect?.(true)).catch(() => undefined),
+					),
+				),
+				new Promise((resolve) => setTimeout(resolve, 1500)),
+			]);
+		} catch (error) {
+			logger.warn(`[process] shutdown cleanup failed: ${error}`);
+		}
+		setTimeout(() => process.exit(0), 150);
+	};
+	process.on("message", (message: unknown) => {
+		if ((message as { type?: string } | null)?.type === "lavamusic_shutdown") {
+			void shutdown("manager shutdown");
+		}
+	});
+	process.on("SIGTERM", () => void shutdown("SIGTERM"));
+	process.on("SIGINT", () => void shutdown("SIGINT"));
+}
 
 export async function launch() {
 	const clientOptions: ClientOptions = {
@@ -45,6 +82,7 @@ export async function launch() {
 	};
 
 	const client = new Lavamusic(clientOptions);
+	registerShutdown(client);
 	setupAntiCrash(client);
 	await client.start(env.TOKEN);
 }

@@ -114,6 +114,7 @@ export default class LavalinkClient extends LavalinkManager {
 			}
 			// Give a fresh tune time to finish its own handshake first.
 			if (Date.now() - (state.tunedAt ?? 0) < 20_000) return;
+			if (player.get("internal_destroystatus") === true) return;
 			const ticks = (voiceDownTicks.get(player.guildId) ?? 0) + 1;
 			voiceDownTicks.set(player.guildId, ticks);
 			if (ticks % 3 !== 0) return; // ~15 s of continuous loss between attempts

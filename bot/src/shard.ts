@@ -16,6 +16,21 @@ export async function start() {
 		execArgv: ["--smol"],
 	});
 
+	// Forward SIGTERM to the shards: each shard disconnects its voice players
+	// before exiting (an abrupt kill orphans the voice session and Discord then
+	// recycles its dead token -> 4006 on every later join).
+	for (const signal of ["SIGTERM", "SIGINT"] as const) {
+		process.on(signal, () => {
+			logger.warn(`[MANAGER] ${signal} received — asking shards to leave voice`);
+			try {
+				for (const shard of manager.shards.values()) {
+					shard.send({ type: "lavamusic_shutdown" }).catch(() => {});
+				}
+			} catch {}
+			setTimeout(() => process.exit(0), 1200);
+		});
+	}
+
 	manager.on("shardCreate", (shard) => {
 		logger.info(`[MANAGER] Launching Shard ${shard.id}...`);
 

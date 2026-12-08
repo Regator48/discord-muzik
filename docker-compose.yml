@@ -8,6 +8,9 @@ services:
     volumes:
       - ./lavalink/application.yml:/opt/Lavalink/application.yml
       - ./lavalink/plugins:/opt/Lavalink/plugins
+      # locally built Lavalink (Koe 3.1.0 + libdave 0.2.0); rollback copy is
+      # lavalink/Lavalink-4.2.2-original.jar
+      - ./lavalink/Lavalink.jar:/opt/Lavalink/Lavalink.jar:ro
     environment:
       - _JAVA_OPTIONS=-Xmx2G
       - SERVER_PORT=2333
