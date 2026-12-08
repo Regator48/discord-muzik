@@ -4,7 +4,7 @@ import logger from "../../structures/Logger";
 import { LavamusicEventType } from "../../types/events";
 import { LOG_LEVEL } from "../../types/log";
 import { sendLog } from "../../utils/BotLog";
-import { coldVoiceJoin } from "../../utils/VoiceStateCache";
+import { coldVoiceJoin, forceVoiceRejoin } from "../../utils/VoiceStateCache";
 export default class Connect extends Event {
 	constructor(client: Lavamusic, file: string) {
 		super(client, file, {
@@ -15,6 +15,17 @@ export default class Connect extends Event {
 
 	public async run(node: LavalinkNode): Promise<void> {
 		logger.success(`Node ${node.id} is ready!`);
+
+		// A Lavalink restart destroys the media session while the bot's player
+		// still believes it is connected, so r!fm would skip the voice join and
+		// Lavalink would never receive a voice update. Re-negotiate every player.
+		setTimeout(() => {
+			for (const player of this.client.manager.players.values()) {
+				if (!player.voiceChannelId) continue;
+				logger.warn(`[voice] node ready: re-negotiating voice for ${player.guildId}`);
+				forceVoiceRejoin(this.client, player);
+			}
+		}, 2500);
 
 		let data = await this.client.db.get_247();
 		if (!data) return;

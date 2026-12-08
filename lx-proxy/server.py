@@ -864,20 +864,26 @@ def tvb_audio_playlist_url(channel):
 
 
 def tvb_ad_state(channel):
-    """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues."""
+    """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues.
+
+    The IN cue (actual length) is only published after the break ends, so for a
+    running break we fall back to the median length of the recent completed
+    breaks. That flips back at the real end instead of ~18 s late.
+    """
     audio_url = tvb_audio_playlist_url(channel)
     playlist = curl_get(audio_url, timeout=10)
 
     now = time.time()
     starts = {}
-    ends = {}
-    for line in playlist.split("\n"):
+    in_dur = {}
+    planned = {}
+    for line in playlist.splitlines():
         if not line.startswith("#EXT-X-DATERANGE"):
             continue
         rid = re.search(r'ID="([^"]+)"', line)
         sdate = re.search(r'START-DATE="([^"]+)"', line)
         dur = re.search(r"(?:^|[ ,])DURATION=([0-9.]+)", line)
-        planned = re.search(r"PLANNED-DURATION=([0-9.]+)", line)
+        plan = re.search(r"PLANNED-DURATION=([0-9.]+)", line)
         if not rid or not sdate:
             continue
         try:
@@ -888,12 +894,20 @@ def tvb_ad_state(channel):
             continue
         if "SCTE35-OUT" in line:
             starts[rid.group(1)] = start
-            ends[rid.group(1)] = start + (float(planned.group(1)) if planned else 120.0)
+            if plan:
+                planned[rid.group(1)] = float(plan.group(1))
         if "SCTE35-IN" in line and dur:
-            ends[rid.group(1)] = start + float(dur.group(1))
+            in_dur[rid.group(1)] = float(dur.group(1))
+
+    completed = sorted(in_dur[k] for k in starts if k in in_dur)
+    typical = completed[len(completed) // 2] if completed else 176.0
+
     for rid, start in starts.items():
-        end = ends.get(rid, start)
-        if start - 2 <= now < end + 1.5:
+        length = in_dur.get(rid)
+        if length is None:
+            # PLANNED-DURATION is a placeholder (540 s); the median is right.
+            length = min(planned.get(rid, typical), typical)
+        if start - 2 <= now < start + length + 0.5:
             return "ad"
     return "program"
 
@@ -962,7 +976,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                                 # Koe re-announces speaking, which rate-limits the gateway.
         BURST_MAX = 32768       # max token bucket (2 s of catch-up)
         CHUNK = 4096
-        BUF_MAX = 2_000_000     # ~2 MB smoothing buffer cap
+        BUF_MAX = 128 * 1024    # ~8 s smoothing cap (latency, not throughput)
 
         buf = collections.deque()
         buf_len = [0]
@@ -984,7 +998,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 force = flag.get("force_next", False)
                 flag["force_next"] = False
                 src = get_url(force=force)
-                hls = ["-live_start_index", "-8"] if ".m3u8" in src else []
+                hls = ["-live_start_index", "-1"] if ".m3u8" in src else []
             if flag["mode"] == "ad":
                 # Local file: the HTTP-only options (-reconnect, -rw_timeout,
                 # -protocol_whitelist) make ffmpeg refuse to open it.
