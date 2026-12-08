@@ -29,7 +29,7 @@ import {
 	Speak,
 	ViewChannel,
 } from "../../utils/Permissions";
-import { replayVoiceUpdate } from "../../utils/VoiceStateCache";
+import { clearZombieVoice } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
 
@@ -187,16 +187,12 @@ export default class FmRadio extends Command {
 				vcRegion: memberVoiceChannel.rtcRegion!,
 			});
 		}
+		// Discord won't re-send VOICE_SERVER_UPDATE for a re-join to a channel the
+		// bot already holds a (stale) voice session in — clear it first so the
+		// join below establishes a FRESH voice session with a new token.
+		clearZombieVoice(client, ctx.guild.id);
+		await new Promise((r) => setTimeout(r, 350));
 		if (!player.connected) await player.connect();
-		// Discord won't re-send VOICE_SERVER_UPDATE when re-joining the same voice
-		// session; replay our cached copy so Lavalink actually gets the token.
-		console.log(
-			`[FM] ${station.key}: post-connect voice token: ${player.voice?.token ? "present" : "MISSING"}`,
-		);
-		if (!player.voice?.token) {
-			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 800);
-			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 2500);
-		}
 		logger.info(
 			`[FM] ${station.key}: connect() done, connected=${player.connected}, vc=${player.voiceChannelId}`,
 		);

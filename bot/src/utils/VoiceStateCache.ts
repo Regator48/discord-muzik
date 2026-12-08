@@ -61,6 +61,22 @@ export function forceVoiceRejoin(
 	}, 300);
 }
 
+/**
+ * Clear any zombie voice session: Discord does not re-send
+ * VOICE_SERVER_UPDATE when a bot re-joins the SAME voice channel it already
+ * holds a (possibly stale) session for — leaving first forces a fresh
+ * handshake with a new token + endpoint.
+ */
+export function clearZombieVoice(client: Lavamusic, guildId: string): void {
+	const shard = client.guilds.cache.get(guildId)?.shard;
+	if (!shard) return;
+	console.log(`[voice] clearing zombie voice session for guild ${guildId}`);
+	shard.send({
+		op: 4,
+		d: { guild_id: guildId, channel_id: null, self_mute: false, self_deaf: true },
+	});
+}
+
 /** Re-send the cached voice payloads for a guild (no-op if we have none). */
 export function replayVoiceUpdate(client: Lavamusic, guildId: string): void {
 	const entry = last.get(guildId);

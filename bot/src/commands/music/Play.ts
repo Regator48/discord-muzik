@@ -26,7 +26,7 @@ import {
 	qualityLine,
 	type SpotifyItem,
 } from "../../utils/ProxyStream";
-import { replayVoiceUpdate } from "../../utils/VoiceStateCache";
+import { clearZombieVoice, replayVoiceUpdate } from "../../utils/VoiceStateCache";
 
 const YT_PLAYLIST_RE = /(?:youtube\.com|youtu\.be)\/.*[?&]list=([a-zA-Z0-9_-]+)/;
 const SPOTIFY_RE = /open\.spotify\.com\/(?:playlist|album|track)\//i;
@@ -309,6 +309,8 @@ export default class Play extends Command {
 				vcRegion: memberVoiceChannel.rtcRegion!,
 			});
 
+		clearZombieVoice(client, ctx.guild.id);
+		await new Promise((r) => setTimeout(r, 350));
 		if (!player.connected) await player.connect();
 		if (!player.voice?.token) {
 			setTimeout(() => replayVoiceUpdate(client, ctx.guild.id), 1500);
