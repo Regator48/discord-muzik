@@ -834,10 +834,27 @@ def tvb_audio_playlist_url(channel):
     return audio_url
 
 
-def tvb_ad_state(channel):
+
+def curl_get(url, timeout=12):
+    """Fetch via curl — the TVB CDN rejects Python urllib's TLS ClientHello
+    (JA3 fingerprinting) while curl passes; ffmpeg is likewise unaffected."""
+    out = subprocess.run(
+        ["curl", "-sL", "--max-time", str(timeout), "-A", TVB_UA, url],
+        capture_output=True, text=True, timeout=timeout + 5,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"curl rc={out.returncode}: {out.stderr[:120]}")
+    if not out.stdout:
+        raise RuntimeError("curl returned an empty body")
+    return out.stdout
+
+
+def tvb_ad_state_from_url(su):
     """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues."""
-    audio_url = tvb_audio_playlist_url(channel)
-    playlist = http_get_retry(audio_url, timeout=10, attempts=2)
+    master = curl_get(su)
+    match = re.search(r'EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
+    audio_url = urllib.parse.urljoin(su, match.group(1)) if match else su
+    playlist = curl_get(audio_url)
 
     now = time.time()
     starts = {}
@@ -867,7 +884,6 @@ def tvb_ad_state(channel):
         if start - 1 <= now < end + 1:
             return "ad"
     return "program"
-
 
 class LXHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -926,6 +942,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     force = attempt > 1 and attempt % 4 == 1
                     try:
                         url = get_url(force)
+                        flag["url"] = url
                     except Exception as e:
                         print(f"[relay] resolve failed (attempt {attempt}): {e}", flush=True)
                         relay_stat(route, error=f"resolve failed (attempt {attempt}): {e}")
@@ -945,6 +962,8 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     src = ad_files[ad_index % len(ad_files)]
                     ad_index += 1
                     hls_opts = []
+                    # keep flag["url"] as the last TVB URL so the watcher can
+                    # return to it; ad files are never fed to the watcher
 
                 cmd = [
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -1026,21 +1045,38 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             return self._relay_unavailable("gave up")
 
     def _ad_watcher(self, channel, flag):
-        """Background SCTE-35 watcher: flips flag["mode"] between program/ad."""
-        last = None
+        """Background SCTE-35 watcher: flips flag["mode"] between program/ad.
+
+        Reuses the signed URL ffmpeg is already pulling (no API hammering); a
+        fresh URL is minted only after repeated failures (expiry/403).
+        """
+        fails = 0
         while not flag["stop"]:
             try:
-                state = tvb_ad_state(channel)
-                if state and state != last:
+                url = flag.get("url")
+                if not url:
+                    url = tvb_audio_url(channel, force=True)
+                    flag["url"] = url
+                state = tvb_ad_state_from_url(url)
+                fails = 0
+                if state != flag["mode"]:
                     print(f"[relay] SCTE-35: now in {state}", flush=True)
                     flag["mode"] = state
-                    last = state
             except Exception as e:
-                print(f"[relay] ad watcher: {e}", flush=True)
+                fails += 1
+                print(f"[relay] ad watcher ({fails}): {e}", flush=True)
+                if fails >= 4:
+                    try:
+                        flag["url"] = tvb_audio_url(channel, force=True)
+                        print("[relay] ad watcher: refreshed signed URL", flush=True)
+                    except Exception as e2:
+                        print(f"[relay] ad watcher refresh failed: {e2}", flush=True)
+                    fails = 0
             for _ in range(10):
                 if flag["stop"]:
                     return
                 time.sleep(0.5)
+
     def _relay_unavailable(self, reason):
         """Fail loudly instead of hanging the client on a silent stream."""
         print(f"[relay] unavailable: {reason}", flush=True)
