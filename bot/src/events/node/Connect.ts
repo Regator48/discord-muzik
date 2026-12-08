@@ -4,7 +4,7 @@ import logger from "../../structures/Logger";
 import { LavamusicEventType } from "../../types/events";
 import { LOG_LEVEL } from "../../types/log";
 import { sendLog } from "../../utils/BotLog";
-import { coldVoiceJoin, forceVoiceRejoin } from "../../utils/VoiceStateCache";
+import { coldVoiceJoin, replayVoiceUpdate } from "../../utils/VoiceStateCache";
 export default class Connect extends Event {
 	constructor(client: Lavamusic, file: string) {
 		super(client, file, {
@@ -22,10 +22,13 @@ export default class Connect extends Event {
 		setTimeout(() => {
 			for (const player of this.client.manager.players.values()) {
 				if (!player.voiceChannelId) continue;
-				logger.warn(`[voice] node ready: re-negotiating voice for ${player.guildId}`);
-				forceVoiceRejoin(this.client, player);
+				// Re-send the cached voice payload to Lavalink only: that re-opens
+				// the media socket without touching a healthy gateway voice state
+				// (a forced leave would kill a working connection).
+				logger.warn(`[voice] node ready: replaying voice state for ${player.guildId}`);
+				replayVoiceUpdate(this.client, player.guildId);
 			}
-		}, 2500);
+		}, 2000);
 
 		let data = await this.client.db.get_247();
 		if (!data) return;
