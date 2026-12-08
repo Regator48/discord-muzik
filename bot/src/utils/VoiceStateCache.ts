@@ -58,7 +58,7 @@ export function forceVoiceRejoin(
 				self_deaf: true,
 			},
 		});
-	}, 300);
+	}, 2500);
 }
 
 /**
@@ -110,14 +110,16 @@ export async function coldVoiceJoin(client: Lavamusic, guildId: string): Promise
 		`[voice] cold join: leaving ${voiceStateOfBot()} and waiting for the gateway to confirm`,
 	);
 	clearZombieVoice(client, guildId);
-	const deadline = Date.now() + 8000;
+	// The gateway can take a long time to apply a voice update (observed >60 s
+	// when the session is wedged), so wait for the actual confirmation.
+	const deadline = Date.now() + 25_000;
 	while (Date.now() < deadline) {
 		if (!voiceStateOfBot()) break;
-		await new Promise((r) => setTimeout(r, 150));
+		await new Promise((r) => setTimeout(r, 250));
 	}
 	// Discord's voice backend tears the media session down slightly after the
 	// gateway state clears; give it a moment before negotiating a new one.
-	await new Promise((r) => setTimeout(r, 2000));
+	await new Promise((r) => setTimeout(r, 3000));
 	console.log(`[voice] cold join: left=${!voiceStateOfBot()}, rejoining now`);
 	return true;
 }

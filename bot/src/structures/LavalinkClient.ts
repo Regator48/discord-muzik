@@ -42,7 +42,12 @@ export default class LavalinkClient extends LavalinkManager {
 			playerOptions: {
 				defaultSearchPlatform: client.env.SEARCH_ENGINE,
 				onDisconnect: {
-					autoReconnect: true,
+					// Never auto-re-join: the client re-joins within milliseconds of
+					// our own leave, so Discord never tears the voice session down and
+					// keeps handing back the same (dead) session id -> voice server
+					// answers every IDENTIFY with 4006. Re-joins are driven by the
+					// voice watcher below instead, which waits for a real leave.
+					autoReconnect: false,
 					destroyPlayer: false,
 				},
 				requesterTransformer: requesterTransformer,

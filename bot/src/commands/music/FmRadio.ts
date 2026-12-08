@@ -191,6 +191,18 @@ export default class FmRadio extends Command {
 		// bot already holds a voice session in — so when we hold a session that is
 		// not actually live, drop it first and let the join below negotiate a
 		// FRESH token. A healthy connection is left untouched (no extra joins).
+		// Follow the invoker: an existing player may be parked in another channel
+		// (e.g. the 24/7 channel), and r!fm must play where the user actually is.
+		if (player.voiceChannelId && player.voiceChannelId !== memberVoiceChannel.id) {
+			logger.info(
+				`[FM] moving player ${player.voiceChannelId} -> ${memberVoiceChannel.id} for ${ctx.guild.id}`,
+			);
+			await player.changeVoiceState({
+				voiceChannelId: memberVoiceChannel.id,
+				selfDeaf: true,
+				selfMute: false,
+			});
+		}
 		if (!player.connected) {
 			await coldVoiceJoin(client, ctx.guild.id);
 			await player.connect();
