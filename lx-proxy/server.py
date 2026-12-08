@@ -985,13 +985,21 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 flag["force_next"] = False
                 src = get_url(force=force)
                 hls = ["-live_start_index", "-8"] if ".m3u8" in src else []
+            if flag["mode"] == "ad":
+                # Local file: the HTTP-only options (-reconnect, -rw_timeout,
+                # -protocol_whitelist) make ffmpeg refuse to open it.
+                inp = ["-i", src]
+            else:
+                inp = [
+                    "-user_agent", TVB_UA, *hls,
+                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                    "-rw_timeout", "15000000",
+                    "-protocol_whitelist", "http,https,tcp,tls,crypto,file",
+                    "-i", src,
+                ]
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-                "-user_agent", TVB_UA, *hls,
-                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                "-rw_timeout", "15000000",
-                "-protocol_whitelist", "http,https,tcp,tls,crypto,file",
-                "-i", src, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100",
+                *inp, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100",
                 "-b:a", "128k", "-f", "mp3", "pipe:1",
             ]
             try:
