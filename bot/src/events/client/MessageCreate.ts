@@ -38,7 +38,10 @@ export default class MessageCreate extends Event {
 				" IDF funding 🔫",
 				"occupation go brrr 🚜",
 			];
-			await message.reply({ content: responses[Math.floor(Math.random() * responses.length)], flags: MessageFlags.SuppressNotifications });
+			await message.reply({
+				content: responses[Math.floor(Math.random() * responses.length)],
+				flags: MessageFlags.SuppressNotifications,
+			});
 		}
 
 		if (!(message.guild && message.guildId)) return;
@@ -205,7 +208,10 @@ export default class MessageCreate extends Event {
 					});
 				}
 
+				// r!fm follows the invoker (it moves the player), so it must not be
+				// blocked when the bot is parked in another voice channel.
 				if (
+					command.name !== "fm" &&
 					clientMember.voice.channel &&
 					clientMember.voice.channelId !== (message.member as GuildMember).voice.channelId
 				) {

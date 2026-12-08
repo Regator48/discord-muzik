@@ -172,7 +172,9 @@ export default class InteractionCreate extends Event {
 						});
 					}
 
+					// r!fm follows the invoker, see MessageCreate.
 					if (
+						command.name !== "fm" &&
 						clientMember.voice.channel &&
 						clientMember.voice.channelId !== (interaction.member as GuildMember).voice.channelId
 					) {
@@ -296,12 +298,14 @@ export default class InteractionCreate extends Event {
 			interaction.isModalSubmit()
 		) {
 			let component = this.client.components.get((interaction as any).customId);
-			
+
 			// Support prefix matching for components (e.g., pdf_dup_keep_*)
 			if (!component) {
 				const customId = (interaction as any).customId;
 				logger.info(`[DEBUG] Button interaction received: ${customId}`);
-				logger.info(`[DEBUG] Available components: ${Array.from(this.client.components.keys()).join(', ')}`);
+				logger.info(
+					`[DEBUG] Available components: ${Array.from(this.client.components.keys()).join(", ")}`,
+				);
 				for (const [name, comp] of this.client.components) {
 					if (customId.startsWith(name)) {
 						logger.info(`[DEBUG] Matched component: ${name}`);
@@ -313,7 +317,7 @@ export default class InteractionCreate extends Event {
 					logger.warn(`[DEBUG] No component matched for: ${customId}`);
 				}
 			}
-			
+
 			if (component) {
 				try {
 					await component.run(interaction as any);
@@ -323,10 +327,12 @@ export default class InteractionCreate extends Event {
 			} else {
 				// Acknowledge the interaction to prevent "application didn't respond"
 				if (interaction.isButton() && !interaction.replied && !interaction.deferred) {
-					await interaction.reply({
-						content: "❌ Button handler not found",
-						flags: 64 // Ephemeral
-					}).catch(() => {});
+					await interaction
+						.reply({
+							content: "❌ Button handler not found",
+							flags: 64, // Ephemeral
+						})
+						.catch(() => {});
 				}
 			}
 		} else if (interaction.type === InteractionType.ApplicationCommandAutocomplete) {
