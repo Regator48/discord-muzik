@@ -311,7 +311,37 @@ export default class FmRadio extends Command {
 			}
 			let url = arg;
 			let title = arg;
-			if (/^https?:\/\//i.test(arg)) {
+			if (/open\.spotify\.com\//i.test(arg)) {
+				// Spotify can't be streamed directly: scrape the embed to a
+				// "title - artists" query, then take the first YouTube match.
+				const sp = await proxyFetch<{ items?: { query?: string }[] }>("/spotify", {
+					url: arg,
+					limit: "1",
+				});
+				const q = sp?.items?.[0]?.query;
+				if (!q) {
+					return await ctx.sendMessage({
+						embeds: [
+							embed()
+								.setColor(client.color.red)
+								.setDescription("Couldn't read that Spotify link — try the song title instead."),
+						],
+					});
+				}
+				const found = await proxyFetch<{ items?: ProxyEntry[] }>("/search", { q });
+				const first = found?.items?.[0];
+				if (!first) {
+					return await ctx.sendMessage({
+						embeds: [
+							embed()
+								.setColor(client.color.red)
+								.setDescription(`Found **${q}** on Spotify but no YouTube match.`),
+						],
+					});
+				}
+				url = first.pageUrl;
+				title = first.title;
+			} else if (/^https?:\/\//i.test(arg)) {
 				const resolved = await proxyResolve(arg);
 				if (resolved) {
 					url = resolved.pageUrl;
