@@ -857,6 +857,55 @@ def load_ad_files():
         return []
 
 
+AD_PLAYLIST_URL = os.environ.get("AD_PLAYLIST", "").strip()
+YTDLP_PROXY = os.environ.get("YTDLP_PROXY", "http://ytdlp-proxy:4567")
+_AD_SOURCES_CACHE = {"at": 0.0, "items": []}
+
+
+def ad_sources():
+    """Sources for ad breaks: an online playlist if AD_PLAYLIST is set, else the
+    local folder. Each entry is {"src": <file or stream URL>, "title": <label>}."""
+    if not AD_PLAYLIST_URL:
+        return [
+            {"src": p, "title": os.path.basename(p)}
+            for p in load_ad_files()
+        ]
+
+    now = time.time()
+    if _AD_SOURCES_CACHE["items"] and now - _AD_SOURCES_CACHE["at"] < 600:
+        return _AD_SOURCES_CACHE["items"]
+
+    items = []
+    for raw in re.split(r"[,\s]+", AD_PLAYLIST_URL):
+        if not raw:
+            continue
+        try:
+            if "list=" in raw or "/playlist" in raw:
+                q = urllib.parse.quote(raw, safe="")
+                data = json.loads(
+                    curl_get(f"{YTDLP_PROXY}/playlist?url={q}&limit=50", timeout=30)
+                )
+                for it in data.get("items", []):
+                    page = it.get("pageUrl") or it.get("url")
+                    if not page:
+                        continue
+                    stream = f"{YTDLP_PROXY}/stream?url={urllib.parse.quote(page, safe='')}"
+                    items.append({"src": stream, "title": it.get("title") or page})
+            else:
+                stream = f"{YTDLP_PROXY}/stream?url={urllib.parse.quote(raw, safe='')}"
+                items.append({"src": stream, "title": raw})
+        except Exception as e:
+            print(f"[relay] ad playlist: {raw[:70]}: {e}", flush=True)
+
+    if items:
+        _AD_SOURCES_CACHE.update({"at": now, "items": items})
+        return items
+
+    # Online playlist unavailable -> keep the radio alive with the local folder.
+    print("[relay] ad playlist unavailable, falling back to local ad-music", flush=True)
+    return [{"src": p, "title": os.path.basename(p)} for p in load_ad_files()]
+
+
 def tvb_audio_playlist_url(channel):
     """Resolve the audio rendition playlist URL (cached 10 min per channel)."""
     hit = _TVB_PLAYLIST_CACHE.get(channel)
@@ -953,8 +1002,14 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         self._relay_route = route
         relay_stat(route, opens=1)
 
-        ad_files = load_ad_files() if channel else []
-        if ad_files and channel:
+        # Don't resolve the online playlist on the connection path (it takes a
+        # few seconds) — pre-warm it in the background and let the watcher use
+        # whatever is cached when the first break hits.
+        ads_on = bool(channel) and (bool(AD_PLAYLIST_URL) or bool(load_ad_files()))
+        if ads_on:
+            threading.Thread(target=ad_sources, daemon=True).start()
+
+        if ads_on:
             def _ad_watch():
                 last = None
                 while not flag["stop"]:
@@ -973,7 +1028,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                         return
                     time.sleep(1.5)
             threading.Thread(target=_ad_watch, daemon=True).start()
-            print(f"[relay] {route}: ad replacement active ({len(ad_files)} tracks)", flush=True)
+            print(f"[relay] {route}: ad replacement active", flush=True)
 
         # Deliver at 2x realtime. Lavaplayer buffers (bufferDurationMs) and applies
         # TCP backpressure; feeding it exactly 1x starves the decoder every few
@@ -995,10 +1050,11 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         def spawn_program_source():
             """Spawn ffmpeg on the source for the current mode (program or ad)."""
             if flag["mode"] == "ad":
-                files = load_ad_files()
-                if files:
-                    src = files[flag.get("ad_index", 0) % len(files)]
-                    flag["ad_track"] = os.path.basename(src)
+                ads = ad_sources()
+                if ads:
+                    entry = ads[flag.get("ad_index", 0) % len(ads)]
+                    src = entry["src"]
+                    flag["ad_track"] = entry["title"]
                     flag["ad_index"] = flag.get("ad_index", 0) + 1
                     hls = []
                     force = False
