@@ -9,6 +9,7 @@ export interface AdItem {
 export interface AdPlaylist {
 	source: "custom" | "env" | "folder";
 	items: AdItem[];
+	enabled?: boolean;
 	duplicate?: boolean;
 }
 
@@ -36,3 +37,5 @@ export const adAdd = (url: string, title?: string) =>
 export const adRemove = (index: number) =>
 	call("/ad-playlist", { method: "POST", body: { op: "remove", index } });
 export const adClear = () => call("/ad-playlist", { method: "POST", body: { op: "clear" } });
+export const adToggle = (enabled: boolean) =>
+	call("/ad-playlist", { method: "POST", body: { op: enabled ? "enable" : "disable" } });

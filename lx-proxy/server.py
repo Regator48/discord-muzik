@@ -859,6 +859,25 @@ def load_ad_files():
 
 AD_PLAYLIST_URL = os.environ.get("AD_PLAYLIST", "").strip()
 AD_PLAYLIST_FILE = os.environ.get("AD_PLAYLIST_FILE", "/app/ad-playlist.json")
+AD_STATE_FILE = os.environ.get("AD_STATE_FILE", "/app/ad-state.json")
+
+
+def ad_enabled():
+    """False = let the TVB ads play as-is (no replacement)."""
+    try:
+        with open(AD_STATE_FILE, encoding="utf-8") as fh:
+            return bool(json.load(fh).get("enabled", True))
+    except Exception:
+        return True
+
+
+def set_ad_enabled(enabled):
+    try:
+        with open(AD_STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"enabled": bool(enabled)}, fh)
+    except Exception as e:
+        print(f"[relay] ad state save failed: {e}", flush=True)
+
 
 
 def load_custom_playlist():
@@ -887,6 +906,9 @@ _AD_SOURCES_CACHE = {"at": 0.0, "items": []}
 def ad_sources():
     """Sources for ad breaks: an online playlist if AD_PLAYLIST is set, else the
     local folder. Each entry is {"src": <file or stream URL>, "title": <label>}."""
+    if not ad_enabled():
+        return []
+
     custom = load_custom_playlist()
     if custom:
         # Custom playlist first, then the local folder: a track that can't be
@@ -1042,7 +1064,11 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         # Don't resolve the online playlist on the connection path (it takes a
         # few seconds) — pre-warm it in the background and let the watcher use
         # whatever is cached when the first break hits.
-        ads_on = bool(channel) and (bool(AD_PLAYLIST_URL) or bool(load_ad_files()))
+        ads_on = (
+            bool(channel)
+            and ad_enabled()
+            and (bool(AD_PLAYLIST_URL) or bool(load_ad_files()))
+        )
         if ads_on:
             threading.Thread(target=ad_sources, daemon=True).start()
 
@@ -1051,6 +1077,15 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 last = None
                 while not flag["stop"]:
                     try:
+                        if not ad_enabled():
+                            if flag["mode"] != "program":
+                                print(f"[relay] {route}: ad replacement disabled — back to program", flush=True)
+                                flag["mode"] = "program"
+                            for _ in range(2):
+                                if flag["stop"]:
+                                    return
+                                time.sleep(0.5)
+                            continue
                         stt = tvb_ad_state(channel)
                         if stt and stt != last:
                             print(f"[relay] {route}: SCTE-35 now {stt}", flush=True)
@@ -1292,6 +1327,12 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             if idx < 1 or idx > len(items):
                 return self._json({"error": "index out of range"}, 400)
             items.pop(idx - 1)
+        elif op in ("enable", "disable"):
+            set_ad_enabled(op == "enable")
+            print(f"[relay] ad replacement {op}d", flush=True)
+            return self._json(
+                {"source": "custom" if items else "folder", "enabled": ad_enabled(), "items": items}
+            )
         elif op == "clear":
             items = []
         else:
@@ -1314,6 +1355,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             items = load_custom_playlist()
             return self._json({
                 "source": "custom" if items else ("env" if AD_PLAYLIST_URL else "folder"),
+                "enabled": ad_enabled(),
                 "items": items,
             })
 

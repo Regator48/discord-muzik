@@ -27,6 +27,7 @@ services:
     volumes:
       - ./ad-music:/app/ad-music:ro
       - ./ad-playlist.json:/app/ad-playlist.json
+      - ./ad-state.json:/app/ad-state.json
     env_file:
       - ./lx-proxy/.env
     environment:

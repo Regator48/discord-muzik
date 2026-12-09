@@ -10,7 +10,7 @@ import {
 } from "discord.js";
 import { Command, type Context, type Lavamusic } from "../../structures/index";
 import logger from "../../structures/Logger";
-import { adAdd, adClear, adList, adRemove } from "../../utils/AdPlaylist";
+import { adAdd, adClear, adList, adRemove, adToggle } from "../../utils/AdPlaylist";
 import {
 	findStation,
 	GROUP_EMOJI,
@@ -279,6 +279,32 @@ export default class FmRadio extends Command {
 		const embed = () => client.embed().setColor(client.color.main);
 
 		const list = async () => (await adList()) ?? { source: "folder" as const, items: [] };
+
+		if (["off", "disable", "passthrough", "原聲"].includes(sub)) {
+			const res = await adToggle(false);
+			return await ctx.sendMessage({
+				embeds: [
+					embed().setDescription(
+						res && res.enabled === false
+							? "📴 Ad replacement **off** — TVB ads will play as-is. `#fm ads on` to bring the music back."
+							: "Could not change the ad mode.",
+					),
+				],
+			});
+		}
+
+		if (["on", "enable"].includes(sub)) {
+			const res = await adToggle(true);
+			return await ctx.sendMessage({
+				embeds: [
+					embed().setDescription(
+						res && res.enabled === true
+							? "📺 Ad replacement **on** — music will play over the ad breaks again."
+							: "Could not change the ad mode.",
+					),
+				],
+			});
+		}
 
 		if (["list", "show", "清單"].includes(sub)) {
 			const data = await list();
