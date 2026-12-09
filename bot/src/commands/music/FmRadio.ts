@@ -248,11 +248,25 @@ export default class FmRadio extends Command {
 				`🔴 **LIVE** — ${station.desc}${formatNowPlaying(now)}\n\n\`#fm stop\` or the button below ends the radio · \`#fm\` for the station list\n${footer}`,
 			);
 		if (now?.art) embed.setThumbnail(now.art);
-		return await respond({
+		const sent = await respond({
 			content: "",
 			embeds: [embed],
 			components: this.stopRow(ctx.guild.id, ctx.author?.id ?? ""),
 		});
+		// Remember the card so the ad-break notice can edit it instead of
+		// posting a new message on every switch.
+		const sentId = (sent as { id?: string })?.id;
+		if (sentId) {
+			player.set("fmCard", {
+				channelId:
+					(sent as { channelId?: string })?.channelId ??
+					(sent as { channel_id?: string })?.channel_id ??
+					ctx.channel.id,
+				messageId: sentId,
+				description: embed.data.description ?? "",
+			});
+		}
+		return sent;
 	}
 
 	public async run(client: Lavamusic, ctx: Context, args: string[]): Promise<any> {

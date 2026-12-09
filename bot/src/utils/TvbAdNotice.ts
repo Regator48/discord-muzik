@@ -1,10 +1,12 @@
 /**
- * Posts a short notice in the radio's text channel when the TVB relay switches
- * into (or out of) an ad break, including the track that replaced the ads.
+ * Edits the radio's "now playing" card when the TVB relay switches into (or out
+ * of) an ad break, instead of posting a new message every time.
  *
- * The relay exposes its live state on /health (`stations["tvb:X"].mode|track`),
- * so the bot just polls it while a TVB station is tuned.
+ * The relay exposes its live state on /health (`stations["tvb:X"].mode|track`);
+ * FmRadio stores the card (`fmCard`: channelId/messageId/base description) on
+ * the player when it tunes.
  */
+import { EmbedBuilder } from "discord.js";
 import type { Player } from "lavalink-client";
 import type { Lavamusic } from "../structures/index";
 import logger from "../structures/Logger";
@@ -12,12 +14,18 @@ import logger from "../structures/Logger";
 const PROXY = process.env.LX_PROXY_URL ?? "http://lx-proxy:4568";
 const POLL_MS = 5000;
 
+interface Card {
+	channelId: string;
+	messageId: string;
+	description: string;
+}
+
 interface TvbStat {
 	mode?: string;
 	track?: string;
 }
 
-/** last mode we posted about, per guild (undefined = not observed yet) */
+/** last mode we applied, per guild (undefined = not observed yet) */
 const lastMode = new Map<string, string>();
 
 async function fetchTvbStat(): Promise<TvbStat | null> {
@@ -38,6 +46,31 @@ function isTvb(player: Player): boolean {
 	return Boolean(fm?.key?.startsWith("tvb"));
 }
 
+async function editCard(client: Lavamusic, card: Card, stat: TvbStat): Promise<boolean> {
+	const channel = client.channels.cache.get(card.channelId);
+	if (!channel || !("messages" in channel)) return false;
+
+	const message = await channel.messages.fetch(card.messageId).catch(() => null);
+	if (!message) return false;
+
+	const description =
+		stat.mode === "ad"
+			? `${card.description}\n\n📺 **廣告時段 · Ad break** — playing 🎵 **${stat.track ?? "music"}**`
+			: card.description;
+
+	const embed = message.embeds[0]
+		? EmbedBuilder.from(message.embeds[0]).setDescription(description)
+		: null;
+
+	try {
+		await message.edit(embed ? { embeds: [embed] } : { content: description });
+		return true;
+	} catch (error) {
+		logger.warn(`[FM] ad notice edit failed: ${error instanceof Error ? error.message : error}`);
+		return false;
+	}
+}
+
 export function startTvbAdNotice(client: Lavamusic): void {
 	const timer = setInterval(async () => {
 		try {
@@ -45,28 +78,19 @@ export function startTvbAdNotice(client: Lavamusic): void {
 			if (!stat?.mode) return;
 
 			for (const player of client.manager.players.values()) {
-				if (!isTvb(player) || !player.textChannelId) continue;
+				if (!isTvb(player)) continue;
 
 				const prev = lastMode.get(player.guildId);
 				if (prev === stat.mode) continue;
 				lastMode.set(player.guildId, stat.mode);
 
-				// First observation after a tune: remember it, don't announce.
+				// First observation after a tune: remember it, don't edit.
 				if (prev === undefined) continue;
 
-				const channel = client.channels.cache.get(player.textChannelId);
-				if (!channel || !("send" in channel)) continue;
+				const card = player.get<Card>("fmCard");
+				if (!card) continue;
 
-				const content =
-					stat.mode === "ad"
-						? `📺 **廣告時段 · Ad break** — playing 🎵 **${stat.track ?? "music"}**`
-						: "📻 **廣告完結 · Back to TVB News**";
-
-				await (channel as { send: (p: { content: string }) => Promise<unknown> })
-					.send({ content })
-					.catch((error: unknown) =>
-						logger.warn(`[FM] ad notice failed: ${error instanceof Error ? error.message : error}`),
-					);
+				await editCard(client, card, stat);
 			}
 		} catch (error) {
 			logger.warn(`[FM] ad notice poll failed: ${error instanceof Error ? error.message : error}`);
