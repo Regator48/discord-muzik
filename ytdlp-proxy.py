@@ -65,6 +65,13 @@ def _norm_tokens(text):
 
 
 def spotify_entries(url, limit):
+    """Scrape the open.spotify.com embed page.
+
+    Spotify moved the payload into <script id="__NEXT_DATA__">; the old
+    "title"/"subtitle" regex now matches nothing. For a track the entity has
+    title + artists[], for a playlist/album a trackList[] of {title, subtitle}.
+    """
+    import json
     import re
     import urllib.request as reqmod
 
@@ -75,19 +82,70 @@ def spotify_entries(url, limit):
     embed_url = "https://open.spotify.com/embed/" + item
     req = reqmod.Request(embed_url, headers={"User-Agent": "Mozilla/5.0"})
     html = reqmod.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
-    pairs = re.findall(r'"title":"([^"]{1,80})","subtitle":"([^"]{1,80})"', html)
+
+    entity = None
+    match = re.search(
+        r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+        html,
+        re.S,
+    )
+    if match:
+        try:
+            data = json.loads(match.group(1))
+            entity = data["props"]["pageProps"]["state"]["data"]["entity"]
+        except Exception:
+            entity = None
+
     items = []
+    if entity:
+        if entity.get("type") == "track":
+            title = entity.get("title") or entity.get("name") or ""
+            artists = ", ".join(
+                a.get("name", "") for a in entity.get("artists", []) if a.get("name")
+            )
+            if title.strip():
+                items.append(
+                    {
+                        "title": title,
+                        "artists": artists,
+                        "query": f"{title} - {artists}".strip(),
+                    }
+                )
+        else:
+            for entry in entity.get("trackList") or []:
+                title = (entry.get("title") or "").strip()
+                artists = (entry.get("subtitle") or "").strip()
+                if not title or not artists or artists == "Spotify":
+                    continue
+                items.append(
+                    {
+                        "title": title,
+                        "artists": artists,
+                        "query": f"{title} - {artists}".strip(),
+                    }
+                )
+                if len(items) >= limit:
+                    break
+
+    if items:
+        return items[:limit]
+
+    # Fallback for the older embed markup.
+    pairs = re.findall(r'"title":"([^"]{1,80})","subtitle":"([^"]{1,80})"', html)
     for title, artists in pairs:
         if not title.strip() or not artists.strip() or artists.strip() == "Spotify":
             continue
-        items.append({
-            "title": title,
-            "artists": artists,
-            "query": f"{title} - {artists}".strip(),
-        })
+        items.append(
+            {
+                "title": title,
+                "artists": artists,
+                "query": f"{title} - {artists}".strip(),
+            }
+        )
         if len(items) >= limit:
             break
     return items
+
 
 
 
