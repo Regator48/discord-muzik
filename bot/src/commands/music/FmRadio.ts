@@ -328,8 +328,11 @@ export default class FmRadio extends Command {
 						],
 					});
 				}
-				const found = await proxyFetch<{ items?: ProxyEntry[] }>("/search", { q });
-				const first = found?.items?.[0];
+				const found = await proxyFetch<{ items?: ProxyEntry[]; results?: ProxyEntry[] }>(
+					"/search",
+					{ q },
+				);
+				const first = found?.items?.[0] ?? found?.results?.[0];
 				if (!first) {
 					return await ctx.sendMessage({
 						embeds: [
@@ -348,8 +351,11 @@ export default class FmRadio extends Command {
 					title = resolved.title;
 				}
 			} else {
-				const found = await proxyFetch<{ items?: ProxyEntry[] }>("/search", { q: arg });
-				const first = found?.items?.[0];
+				const found = await proxyFetch<{ items?: ProxyEntry[]; results?: ProxyEntry[] }>(
+					"/search",
+					{ q: arg },
+				);
+				const first = found?.items?.[0] ?? found?.results?.[0];
 				if (!first) {
 					return await ctx.sendMessage({
 						embeds: [
