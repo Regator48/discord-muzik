@@ -889,12 +889,17 @@ def ad_sources():
     local folder. Each entry is {"src": <file or stream URL>, "title": <label>}."""
     custom = load_custom_playlist()
     if custom:
+        # Custom playlist first, then the local folder: a track that can't be
+        # resolved (age-restricted / removed video) must not silence the break.
         return [
             {
                 "src": f"{YTDLP_PROXY}/stream?url={urllib.parse.quote(i['url'], safe='')}",
                 "title": i.get("title") or i["url"],
             }
             for i in custom
+        ] + [
+            {"src": p, "title": os.path.basename(p)}
+            for p in load_ad_files()
         ]
 
     if not AD_PLAYLIST_URL:
