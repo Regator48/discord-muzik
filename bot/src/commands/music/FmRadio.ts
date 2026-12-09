@@ -10,6 +10,7 @@ import {
 } from "discord.js";
 import { Command, type Context, type Lavamusic } from "../../structures/index";
 import logger from "../../structures/Logger";
+import { adAdd, adClear, adList, adRemove } from "../../utils/AdPlaylist";
 import {
 	findStation,
 	GROUP_EMOJI,
@@ -29,6 +30,7 @@ import {
 	Speak,
 	ViewChannel,
 } from "../../utils/Permissions";
+import { type ProxyEntry, proxyFetch, proxyResolve } from "../../utils/ProxyStream";
 import { coldVoiceJoin } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
@@ -269,9 +271,138 @@ export default class FmRadio extends Command {
 		return sent;
 	}
 
+	private async handleAds(client: Lavamusic, ctx: Context, query: string): Promise<any> {
+		const rest = query.replace(/^ads?\s*/i, "").trim();
+		const [subRaw, ...tail] = rest.split(/\s+/);
+		const sub = (subRaw || "list").toLowerCase();
+		const arg = tail.join(" ").trim();
+		const embed = () => client.embed().setColor(client.color.main);
+
+		const list = async () => (await adList()) ?? { source: "folder" as const, items: [] };
+
+		if (["list", "show", "清單"].includes(sub)) {
+			const data = await list();
+			if (!data.items.length) {
+				return await ctx.sendMessage({
+					embeds: [
+						embed().setDescription(
+							`No songs in the ad-break playlist yet.\nAdd one with \`#fm ads add <youtube link or search>\`.\n-# Source: ${data.source === "custom" ? "custom playlist" : "local ad-music folder"}`,
+						),
+					],
+				});
+			}
+			const lines = data.items.map((it, i) => `**${i + 1}.** [${it.title}](${it.url})`).join("\n");
+			return await ctx.sendMessage({
+				embeds: [
+					embed()
+						.setTitle("🎵 Ad-break playlist")
+						.setDescription(
+							`${lines}\n\n-# \`#fm ads add <song>\` · \`#fm ads remove <n>\` · \`#fm ads clear\``,
+						),
+				],
+			});
+		}
+
+		if (["add", "加"].includes(sub)) {
+			if (!arg) {
+				return await ctx.sendMessage({
+					embeds: [embed().setDescription("Usage: `#fm ads add <youtube link or search text>`")],
+				});
+			}
+			let url = arg;
+			let title = arg;
+			if (/^https?:\/\//i.test(arg)) {
+				const resolved = await proxyResolve(arg);
+				if (resolved) {
+					url = resolved.pageUrl;
+					title = resolved.title;
+				}
+			} else {
+				const found = await proxyFetch<{ items?: ProxyEntry[] }>("/search", { q: arg });
+				const first = found?.items?.[0];
+				if (!first) {
+					return await ctx.sendMessage({
+						embeds: [
+							embed().setColor(client.color.red).setDescription(`Couldn't find **${arg}**.`),
+						],
+					});
+				}
+				url = first.pageUrl;
+				title = first.title;
+			}
+			const res = await adAdd(url, title);
+			if (!res) {
+				return await ctx.sendMessage({
+					embeds: [
+						embed()
+							.setColor(client.color.red)
+							.setDescription("Ad playlist is unavailable right now."),
+					],
+				});
+			}
+			return await ctx.sendMessage({
+				embeds: [
+					embed().setDescription(
+						res.duplicate
+							? `**${title}** is already in the ad playlist.`
+							: `➕ Added **${title}** — ${res.items.length} song(s) in the ad playlist.`,
+					),
+				],
+			});
+		}
+
+		if (["remove", "rm", "del", "刪"].includes(sub)) {
+			const n = Number.parseInt(arg, 10);
+			if (!Number.isFinite(n)) {
+				return await ctx.sendMessage({
+					embeds: [embed().setDescription("Usage: `#fm ads remove <number>` (see `#fm ads list`)")],
+				});
+			}
+			const res = await adRemove(n);
+			if (!res) {
+				return await ctx.sendMessage({
+					embeds: [
+						embed()
+							.setColor(client.color.red)
+							.setDescription("Could not remove — check the number."),
+					],
+				});
+			}
+			return await ctx.sendMessage({
+				embeds: [embed().setDescription(`➖ Removed #${n} — ${res.items.length} song(s) left.`)],
+			});
+		}
+
+		if (["clear", "清空"].includes(sub)) {
+			const res = await adClear();
+			return await ctx.sendMessage({
+				embeds: [
+					embed().setDescription(
+						res
+							? "🧹 Ad playlist cleared — the local ad-music folder is used again."
+							: "Could not clear the playlist.",
+					),
+				],
+			});
+		}
+
+		return await ctx.sendMessage({
+			embeds: [
+				embed().setDescription(
+					"`#fm ads list` · `#fm ads add <song>` · `#fm ads remove <n>` · `#fm ads clear`",
+				),
+			],
+		});
+	}
+
 	public async run(client: Lavamusic, ctx: Context, args: string[]): Promise<any> {
 		const query = args.join(" ").trim();
 		const player = client.manager.getPlayer(ctx.guild.id);
+
+		// r!fm ads [list|add <query>|remove <n>|clear] — the ad-break playlist.
+		if (/^ads?\b/i.test(query)) {
+			return await this.handleAds(client, ctx, query);
+		}
 
 		if (/^(stop|off|停|收檔)$/i.test(query)) {
 			if (!player || !player.get("fm")) {

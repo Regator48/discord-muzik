@@ -858,6 +858,28 @@ def load_ad_files():
 
 
 AD_PLAYLIST_URL = os.environ.get("AD_PLAYLIST", "").strip()
+AD_PLAYLIST_FILE = os.environ.get("AD_PLAYLIST_FILE", "/app/ad-playlist.json")
+
+
+def load_custom_playlist():
+    """[{url, title}] added from Discord (r!fm ads add ...)."""
+    try:
+        with open(AD_PLAYLIST_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, list):
+            return [i for i in data if isinstance(i, dict) and i.get("url")]
+    except Exception:
+        pass
+    return []
+
+
+def save_custom_playlist(items):
+    try:
+        with open(AD_PLAYLIST_FILE, "w", encoding="utf-8") as fh:
+            json.dump(items, fh, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[relay] ad playlist save failed: {e}", flush=True)
+
 YTDLP_PROXY = os.environ.get("YTDLP_PROXY", "http://ytdlp-proxy:4567")
 _AD_SOURCES_CACHE = {"at": 0.0, "items": []}
 
@@ -865,6 +887,16 @@ _AD_SOURCES_CACHE = {"at": 0.0, "items": []}
 def ad_sources():
     """Sources for ad breaks: an online playlist if AD_PLAYLIST is set, else the
     local folder. Each entry is {"src": <file or stream URL>, "title": <label>}."""
+    custom = load_custom_playlist()
+    if custom:
+        return [
+            {
+                "src": f"{YTDLP_PROXY}/stream?url={urllib.parse.quote(i['url'], safe='')}",
+                "title": i.get("title") or i["url"],
+            }
+            for i in custom
+        ]
+
     if not AD_PLAYLIST_URL:
         return [
             {"src": p, "title": os.path.basename(p)}
@@ -1227,6 +1259,43 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         self._cors()
         self.end_headers()
 
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/ad-playlist":
+            return self._json({"error": "unknown endpoint"}, 404)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception as e:
+            return self._json({"error": f"bad json: {e}"}, 400)
+
+        items = load_custom_playlist()
+        op = (body.get("op") or "").lower()
+        if op == "add":
+            url = (body.get("url") or "").strip()
+            if not url:
+                return self._json({"error": "missing url"}, 400)
+            title = (body.get("title") or url).strip()
+            if any(i["url"] == url for i in items):
+                return self._json({"source": "custom", "items": items, "duplicate": True})
+            items.append({"url": url, "title": title})
+        elif op == "remove":
+            try:
+                idx = int(body.get("index"))
+            except Exception:
+                return self._json({"error": "missing index"}, 400)
+            if idx < 1 or idx > len(items):
+                return self._json({"error": "index out of range"}, 400)
+            items.pop(idx - 1)
+        elif op == "clear":
+            items = []
+        else:
+            return self._json({"error": "unknown op"}, 400)
+
+        save_custom_playlist(items)
+        print(f"[relay] ad playlist {op}: {len(items)} item(s)", flush=True)
+        return self._json({"source": "custom", "items": items})
+
     def do_GET(self):
         # Handle raw UTF-8 in path by encoding it
         try:
@@ -1235,6 +1304,13 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             path = urllib.parse.quote(self.path, safe=":/?=&%#")
         parsed = urllib.parse.urlparse(path)
         params = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/ad-playlist":
+            items = load_custom_playlist()
+            return self._json({
+                "source": "custom" if items else ("env" if AD_PLAYLIST_URL else "folder"),
+                "items": items,
+            })
 
         if parsed.path == "/health":
             with RELAY_STATS_LOCK:

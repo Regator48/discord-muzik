@@ -26,6 +26,7 @@ services:
       - botnet
     volumes:
       - ./ad-music:/app/ad-music:ro
+      - ./ad-playlist.json:/app/ad-playlist.json
     env_file:
       - ./lx-proxy/.env
     environment:
