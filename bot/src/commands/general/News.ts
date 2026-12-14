@@ -1,6 +1,6 @@
-import { Command, type Context, type Lavamusic } from "../../structures/index";
-import { SendMessages, EmbedLinks, ReadMessageHistory, ViewChannel } from "../../utils/Permissions";
 import { EmbedBuilder } from "discord.js";
+import { Command, type Context, type Lavamusic } from "../../structures/index";
+import { EmbedLinks, ReadMessageHistory, SendMessages, ViewChannel } from "../../utils/Permissions";
 
 export default class NewsReport extends Command {
 	constructor(client: Lavamusic) {
@@ -33,9 +33,11 @@ export default class NewsReport extends Command {
 		try {
 			// Bot runs on host network — docker-monitor is on localhost:3001
 			const monitorUrl = "http://127.0.0.1:3001";
+			// Deliver the report to the channel the command was typed in.
 			const response = await fetch(`${monitorUrl}/api/news/send-to-discord`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ channelId: ctx.channel.id }),
 			});
 
 			if (!response.ok) {

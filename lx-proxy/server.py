@@ -1126,7 +1126,11 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                                 # Koe re-announces speaking, which rate-limits the gateway.
         BURST_MAX = 32768       # max token bucket (2 s of catch-up)
         CHUNK = 4096
-        BUF_MAX = 128 * 1024    # ~8 s smoothing cap (latency, not throughput)
+        # ~32 s of audio (512 KB @ 128 kbps). TVB's HLS only produces a segment
+        # every ~8 s, so anything under ~16 s runs dry between segments and the
+        # decoder starves (start-of-stream stutter). The bot reads this value
+        # back as buffer_seconds to time the ad-break volume ducking.
+        BUF_MAX = 512 * 1024
 
         buf = collections.deque()
         buf_len = [0]
@@ -1150,7 +1154,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                 force = flag.get("force_next", False)
                 flag["force_next"] = False
                 src = get_url(force=force)
-                hls = ["-live_start_index", "-1"] if ".m3u8" in src else []
+                hls = ["-live_start_index", "-4"] if ".m3u8" in src else []
             if flag["mode"] == "ad":
                 # Local file: the HTTP-only options (-reconnect, -rw_timeout,
                 # -protocol_whitelist) make ffmpeg refuse to open it.
