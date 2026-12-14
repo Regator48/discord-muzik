@@ -1,6 +1,7 @@
 import { I18N } from "../../structures/I18n";
 import { Command, type Context, type Lavamusic } from "../../structures/index";
 import { EmbedLinks, ReadMessageHistory, SendMessages, ViewChannel } from "../../utils/Permissions";
+import { getDuckState } from "../../utils/TvbAdNotice";
 
 export default class Volume extends Command {
 	constructor(client: Lavamusic) {
@@ -44,6 +45,24 @@ export default class Volume extends Command {
 		const embed = this.client.embed();
 		const number = Number(args[0]);
 		if (!player) return await ctx.sendMessage(ctx.locale(I18N.events.message.no_music_playing));
+
+		// `r!volume` with no argument: show the current volume (incl. ad duck).
+		if (!args[0]) {
+			const duck = getDuckState(ctx.guild.id);
+			const vol = player.volume ?? 100;
+			const filled = Math.max(1, Math.round(vol / 10));
+			const bar = "▮".repeat(filled) + "▯".repeat(Math.max(0, 10 - filled));
+			const lines = [`🔊 Volume: **${vol}%**  ${bar}`];
+			if (duck.ducked) {
+				lines.push(
+					`🔇 **Ad-break duck active** — normal volume **${duck.prevVolume ?? 100}%** returns when the break ends.`,
+				);
+			}
+			return await ctx.sendMessage({
+				embeds: [embed.setColor(this.client.color.main).setDescription(lines.join("\n"))],
+			});
+		}
+
 		if (Number.isNaN(number) || number < 0 || number > 200) {
 			let description = "";
 			if (Number.isNaN(number))

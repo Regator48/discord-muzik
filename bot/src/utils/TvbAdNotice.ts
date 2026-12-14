@@ -130,6 +130,12 @@ async function editCard(
 		);
 }
 
+/** Current ad-duck state for a guild (used by the volume command). */
+export function getDuckState(guildId: string): { ducked: boolean; prevVolume?: number } {
+	const state = ducks.get(guildId);
+	return { ducked: Boolean(state?.ducked), prevVolume: state?.prevVolume };
+}
+
 export function startTvbAdNotice(client: Lavamusic): void {
 	const timer = setInterval(async () => {
 		try {
