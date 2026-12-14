@@ -185,3 +185,12 @@ export function startTvbAdNotice(client: Lavamusic): void {
 	}, POLL_MS);
 	timer.unref?.();
 }
+
+/** Manual demo of the duck (r!fm ads test): fades down, waits, fades back. */
+export async function testDuck(player: Player, seconds = 15): Promise<void> {
+	const stat = await fetchHealth();
+	const ratio = stat?.duck_ratio ?? DEFAULT_DUCK_RATIO;
+	const state: DuckState = { ducked: false };
+	duckTo(player, state, ratio);
+	setTimeout(() => restoreFrom(player, state), seconds * 1000);
+}

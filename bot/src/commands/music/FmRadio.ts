@@ -31,6 +31,7 @@ import {
 	ViewChannel,
 } from "../../utils/Permissions";
 import { type ProxyEntry, proxyFetch, proxyResolve } from "../../utils/ProxyStream";
+import { testDuck } from "../../utils/TvbAdNotice";
 import { coldVoiceJoin } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
@@ -313,6 +314,24 @@ export default class FmRadio extends Command {
 						res && res.enabled === true
 							? "📺 Ad replacement **on** — music will play over the ad breaks again."
 							: "Could not change the ad mode.",
+					),
+				],
+			});
+		}
+
+		if (["test", "demo"].includes(sub)) {
+			const player = client.manager.getPlayer(ctx.guild.id);
+			if (!player?.voiceChannelId) {
+				return await ctx.sendMessage({
+					embeds: [embed().setDescription("Tune in first — `r!fm tvb`.")],
+				});
+			}
+			const before = player.volume ?? 100;
+			await testDuck(player, 15);
+			return await ctx.sendMessage({
+				embeds: [
+					embed().setDescription(
+						`🔉 Test duck: fading **${before}% → ${Math.round(before * (await (await fetch(`${process.env.LX_PROXY_URL}/health`)).json()).duck_ratio * 100)}%** for 15 s, then back up.`,
 					),
 				],
 			});
