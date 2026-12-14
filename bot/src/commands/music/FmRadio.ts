@@ -10,7 +10,7 @@ import {
 } from "discord.js";
 import { Command, type Context, type Lavamusic } from "../../structures/index";
 import logger from "../../structures/Logger";
-import { adAdd, adClear, adList, adRemove, adToggle } from "../../utils/AdPlaylist";
+import { adAdd, adClear, adDuckRatio, adList, adRemove, adToggle } from "../../utils/AdPlaylist";
 import {
 	findStation,
 	GROUP_EMOJI,
@@ -35,7 +35,7 @@ import { coldVoiceJoin } from "../../utils/VoiceStateCache";
 
 const PICK_TIMEOUT_MS = 60_000;
 
-/** Unique per guild+invoker so two `#fm` pickers in one guild can't cross-wire. */
+/** Unique per guild+invoker so two `r!fm` pickers in one guild can't cross-wire. */
 const fmPickId = (guildId: string, userId: string): string => `fm:pick:${guildId}:${userId}`;
 const fmStopId = (guildId: string, userId: string): string => `fm:stop:${guildId}:${userId}`;
 
@@ -53,8 +53,20 @@ export default class FmRadio extends Command {
 			description: {
 				content:
 					"Listen to live Hong Kong radio & TV news audio (RTHK · 881903 · Metro · TVB) in your voice channel",
-				usage: "fm [station | stop | status]",
-				examples: ["fm", "fm 3", "fm 903", "fm rthk1", "fm stop"],
+				usage: "fm [station | status | stop | ads list|add|remove|clear|on|off|volume]",
+				examples: [
+					"fm",
+					"fm 3",
+					"fm 903",
+					"fm rthk1",
+					"fm stop",
+					"fm status",
+					"fm ads list",
+					"fm ads add <youtube link or search>",
+					"fm ads remove 2",
+					"fm ads volume 20",
+					"fm ads off",
+				],
 			},
 			category: "music",
 			aliases: ["hkfm"],
@@ -109,7 +121,7 @@ export default class FmRadio extends Command {
 		});
 
 		lines.push("");
-		lines.push(`-# Pick a station from the menu below · \`#fm stop\` ends the radio.`);
+		lines.push(`-# Pick a station from the menu below · \`r!fm stop\` ends the radio.`);
 
 		return client
 			.embed()
@@ -230,7 +242,7 @@ export default class FmRadio extends Command {
 						.embed()
 						.setColor(client.color.red)
 						.setDescription(
-							`Could not tune in to **${stationLabel(station)}**.\n${result.error ?? ""}\n\n-# Try another station with \`#fm\`.`,
+							`Could not tune in to **${stationLabel(station)}**.\n${result.error ?? ""}\n\n-# Try another station with \`r!fm\`.`,
 						),
 				],
 			});
@@ -247,7 +259,7 @@ export default class FmRadio extends Command {
 			.setColor(client.color.green)
 			.setTitle(`${GROUP_EMOJI[station.group]} ${stationLabel(station)}`)
 			.setDescription(
-				`🔴 **LIVE** — ${station.desc}${formatNowPlaying(now)}\n\n\`#fm stop\` or the button below ends the radio · \`#fm\` for the station list\n${footer}`,
+				`🔴 **LIVE** — ${station.desc}${formatNowPlaying(now)}\n\n\`r!fm stop\` or the button below ends the radio · \`r!fm\` for the station list\n${footer}`,
 			);
 		if (now?.art) embed.setThumbnail(now.art);
 		const sent = await respond({
@@ -286,7 +298,7 @@ export default class FmRadio extends Command {
 				embeds: [
 					embed().setDescription(
 						res && res.enabled === false
-							? "📴 Ad replacement **off** — TVB ads will play as-is. `#fm ads on` to bring the music back."
+							? "📴 Ad replacement **off** — TVB ads will play as-is. `r!fm ads on` to bring the music back."
 							: "Could not change the ad mode.",
 					),
 				],
@@ -312,7 +324,7 @@ export default class FmRadio extends Command {
 				return await ctx.sendMessage({
 					embeds: [
 						embed().setDescription(
-							`No songs in the ad-break playlist yet.\nAdd one with \`#fm ads add <youtube link or search>\`.\n-# Source: ${data.source === "custom" ? "custom playlist" : "local ad-music folder"}`,
+							`No songs in the ad-break playlist yet.\nAdd one with \`r!fm ads add <youtube link or search>\`.\n-# Source: ${data.source === "custom" ? "custom playlist" : "local ad-music folder"}`,
 						),
 					],
 				});
@@ -323,7 +335,7 @@ export default class FmRadio extends Command {
 					embed()
 						.setTitle("🎵 Ad-break playlist")
 						.setDescription(
-							`${lines}\n\n-# \`#fm ads add <song>\` · \`#fm ads remove <n>\` · \`#fm ads clear\``,
+							`${lines}\n\n-# \`r!fm ads add <song>\` · \`r!fm ads remove <n>\` · \`r!fm ads clear\``,
 						),
 				],
 			});
@@ -332,7 +344,7 @@ export default class FmRadio extends Command {
 		if (["add", "加"].includes(sub)) {
 			if (!arg) {
 				return await ctx.sendMessage({
-					embeds: [embed().setDescription("Usage: `#fm ads add <youtube link or search text>`")],
+					embeds: [embed().setDescription("Usage: `r!fm ads add <youtube link or search text>`")],
 				});
 			}
 			let url = arg;
@@ -417,7 +429,9 @@ export default class FmRadio extends Command {
 			const n = Number.parseInt(arg, 10);
 			if (!Number.isFinite(n)) {
 				return await ctx.sendMessage({
-					embeds: [embed().setDescription("Usage: `#fm ads remove <number>` (see `#fm ads list`)")],
+					embeds: [
+						embed().setDescription("Usage: `r!fm ads remove <number>` (see `r!fm ads list`)"),
+					],
 				});
 			}
 			const res = await adRemove(n);
@@ -432,6 +446,29 @@ export default class FmRadio extends Command {
 			}
 			return await ctx.sendMessage({
 				embeds: [embed().setDescription(`➖ Removed #${n} — ${res.items.length} song(s) left.`)],
+			});
+		}
+
+		if (["volume", "vol", "duck"].includes(sub)) {
+			const n = Number.parseInt(arg, 10);
+			if (!Number.isFinite(n) || n < 1 || n > 99) {
+				return await ctx.sendMessage({
+					embeds: [
+						embed().setDescription(
+							"Usage: `r!fm ads volume <1-99>` — volume during ad breaks, as a % of the normal volume.",
+						),
+					],
+				});
+			}
+			const res = await adDuckRatio(n / 100);
+			return await ctx.sendMessage({
+				embeds: [
+					embed().setDescription(
+						res
+							? `🔉 Ad-break volume set to **${n}%** of the normal level (fades down slowly when a break starts).`
+							: "Could not set the ad volume.",
+					),
+				],
 			});
 		}
 
@@ -451,7 +488,7 @@ export default class FmRadio extends Command {
 		return await ctx.sendMessage({
 			embeds: [
 				embed().setDescription(
-					"`#fm ads list` · `#fm ads add <song>` · `#fm ads remove <n>` · `#fm ads clear`",
+					"`r!fm ads list` · `r!fm ads add <song>` · `r!fm ads remove <n>` · `r!fm ads clear`",
 				),
 			],
 		});
@@ -473,7 +510,7 @@ export default class FmRadio extends Command {
 						client
 							.embed()
 							.setColor(client.color.red)
-							.setDescription("No radio station is tuned in. Run `#fm` to see the list."),
+							.setDescription("No radio station is tuned in. Run `r!fm` to see the list."),
 					],
 				});
 			}
@@ -499,7 +536,7 @@ export default class FmRadio extends Command {
 						client
 							.embed()
 							.setColor(client.color.red)
-							.setDescription("No radio station is tuned in. Run `#fm` to see the list."),
+							.setDescription("No radio station is tuned in. Run `r!fm` to see the list."),
 					],
 				});
 			}
@@ -522,7 +559,7 @@ export default class FmRadio extends Command {
 							.embed()
 							.setColor(client.color.red)
 							.setDescription(
-								`No HK station matches **${query}**. Run \`#fm\` for the list (or try \`#fm 903\`, \`#fm rthk3\`).`,
+								`No HK station matches **${query}**. Run \`r!fm\` for the list (or try \`r!fm 903\`, \`r!fm rthk3\`).`,
 							),
 					],
 				});
@@ -556,7 +593,7 @@ export default class FmRadio extends Command {
 			if (int.user.id !== ctx.author?.id) {
 				return await int
 					.reply({
-						content: `This picker belongs to <@${ctx.author?.id}> — run \`#fm\` for your own.`,
+						content: `This picker belongs to <@${ctx.author?.id}> — run \`r!fm\` for your own.`,
 						flags: MessageFlags.Ephemeral | MessageFlags.SuppressNotifications,
 					})
 					.catch(() => {});
@@ -566,7 +603,7 @@ export default class FmRadio extends Command {
 			if (!station) {
 				return await int
 					.reply({
-						content: "Unknown station — run `#fm` again.",
+						content: "Unknown station — run `r!fm` again.",
 						flags: MessageFlags.Ephemeral | MessageFlags.SuppressNotifications,
 					})
 					.catch(() => {});
@@ -598,7 +635,7 @@ export default class FmRadio extends Command {
 				if (!fresh || fresh.components.length === 0) return;
 
 				const expired = EmbedBuilder.from(fresh.embeds[0]).setDescription(
-					`${fresh.embeds[0]?.description ?? ""}\n-# ⌛ Picker expired — run \`#fm\` again.`,
+					`${fresh.embeds[0]?.description ?? ""}\n-# ⌛ Picker expired — run \`r!fm\` again.`,
 				);
 				await ctx.editMessage({
 					content: "",

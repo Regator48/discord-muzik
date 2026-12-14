@@ -878,6 +878,29 @@ def ad_enabled():
         return True
 
 
+def ad_duck_ratio():
+    """Volume during ad breaks as a fraction of the normal volume (0.05-0.95)."""
+    try:
+        with open(AD_STATE_FILE, encoding="utf-8") as fh:
+            return max(0.05, min(0.95, float(json.load(fh).get("duck_ratio", 0.25))))
+    except Exception:
+        return 0.25
+
+
+def set_ad_duck_ratio(ratio):
+    try:
+        with open(AD_STATE_FILE, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except Exception:
+        state = {"enabled": True}
+    state["duck_ratio"] = max(0.05, min(0.95, float(ratio)))
+    try:
+        with open(AD_STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+    except Exception as e:
+        print(f"[relay] ad duck ratio save failed: {e}", flush=True)
+
+
 def set_ad_enabled(enabled):
     try:
         with open(AD_STATE_FILE, "w", encoding="utf-8") as fh:
@@ -1248,6 +1271,13 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         reader_thread = threading.Thread(target=reader, daemon=True)
         reader_thread.start()
 
+        # Pre-buffer ~10 s before responding: Lavaplayer starts playing as soon
+        # as frames arrive, so a slow first segment burst used to stutter.
+        PREBUFFER_BYTES = 160 * 1024
+        pre_deadline = time.time() + 12
+        while not flag["stop"] and buf_len[0] < PREBUFFER_BYTES and time.time() < pre_deadline:
+            time.sleep(0.15)
+
         # --- paced writer: steady 128 kbps out of the smoothing buffer --------
         started = False
         last_buf_pub = 0.0
@@ -1355,6 +1385,21 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             if idx < 1 or idx > len(items):
                 return self._json({"error": "index out of range"}, 400)
             items.pop(idx - 1)
+        elif op == "duckratio":
+            try:
+                ratio = float(body.get("ratio"))
+            except Exception:
+                return self._json({"error": "missing ratio"}, 400)
+            set_ad_duck_ratio(ratio)
+            print(f"[relay] ad duck ratio -> {round(ratio * 100)}%", flush=True)
+            return self._json(
+                {
+                    "source": "custom" if items else "folder",
+                    "enabled": ad_enabled(),
+                    "duck_ratio": ad_duck_ratio(),
+                    "items": items,
+                }
+            )
         elif op in ("enable", "disable"):
             set_ad_enabled(op == "enable")
             print(f"[relay] ad replacement {op}d", flush=True)
@@ -1384,6 +1429,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             return self._json({
                 "source": "custom" if items else ("env" if AD_PLAYLIST_URL else "folder"),
                 "enabled": ad_enabled(),
+                "duck_ratio": ad_duck_ratio(),
                 "items": items,
             })
 
@@ -1393,6 +1439,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
             return self._json({
                 "status": "ok",
                 "uptime_seconds": round(time.time() - _STARTED_AT),
+                "duck_ratio": ad_duck_ratio(),
                 "stations": stations,
             })
 

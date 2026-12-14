@@ -10,6 +10,7 @@ export interface AdPlaylist {
 	source: "custom" | "env" | "folder";
 	items: AdItem[];
 	enabled?: boolean;
+	duck_ratio?: number;
 	duplicate?: boolean;
 }
 
@@ -39,3 +40,6 @@ export const adRemove = (index: number) =>
 export const adClear = () => call("/ad-playlist", { method: "POST", body: { op: "clear" } });
 export const adToggle = (enabled: boolean) =>
 	call("/ad-playlist", { method: "POST", body: { op: enabled ? "enable" : "disable" } });
+/** Duck level during ad breaks, as a fraction of the normal volume (0.05-0.95). */
+export const adDuckRatio = (ratio: number) =>
+	call("/ad-playlist", { method: "POST", body: { op: "duckratio", ratio } });

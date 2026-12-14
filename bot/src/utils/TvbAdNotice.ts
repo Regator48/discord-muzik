@@ -20,7 +20,7 @@ import logger from "../structures/Logger";
 
 const PROXY = process.env.LX_PROXY_URL ?? "http://lx-proxy:4568";
 const POLL_MS = 4000;
-const DUCK_RATIO = 0.25; // volume during ad breaks
+const DEFAULT_DUCK_RATIO = 0.25; // volume during ad breaks (overridable via r!fm ads volume)
 const FADE_MS = 2600; // "80s ending" style slow drop
 const FADE_STEPS = 8;
 /** Lavalink's own frame buffer, on top of the relay's queue. */
@@ -37,6 +37,7 @@ interface TvbStat {
 	track?: string;
 	ad_end?: number;
 	buffer_seconds?: number;
+	duck_ratio?: number;
 }
 
 interface DuckState {
@@ -83,12 +84,12 @@ async function fadeVolume(player: Player, from: number, to: number): Promise<voi
 	}
 }
 
-function duckTo(player: Player, state: DuckState): void {
+function duckTo(player: Player, state: DuckState, ratio: number): void {
 	if (state.ducked) return;
 	const cur = player.volume ?? 100;
 	state.prevVolume = cur;
 	state.ducked = true;
-	void fadeVolume(player, cur, Math.max(1, Math.round(cur * DUCK_RATIO)));
+	void fadeVolume(player, cur, Math.max(1, Math.round(cur * ratio)));
 }
 
 function restoreFrom(player: Player, state: DuckState): void {
@@ -107,6 +108,7 @@ async function editCard(
 	card: Card,
 	ducked: boolean,
 	track?: string,
+	duckRatio?: number,
 ): Promise<void> {
 	const channel = client.channels.cache.get(card.channelId);
 	if (!channel || !("messages" in channel)) return;
@@ -115,7 +117,7 @@ async function editCard(
 
 	const description = ducked
 		? `${card.description}\n\n📺 **廣告時段 · Ad break** — 🔉 volume ducked to ${Math.round(
-				DUCK_RATIO * 100,
+				(duckRatio ?? DEFAULT_DUCK_RATIO) * 100,
 			)}%${track ? ` · live stream kept (no news missed)` : ""}`
 		: card.description;
 
@@ -152,7 +154,8 @@ export function startTvbAdNotice(client: Lavamusic): void {
 
 				const mode = stat.mode;
 				if (mode === "ad" && !state.ducked) {
-					duckTo(player, state);
+					const ratio = stat.duck_ratio ?? DEFAULT_DUCK_RATIO;
+					duckTo(player, state, ratio);
 					// Fade back exactly when the listener reaches the programme end.
 					if (stat.ad_end) {
 						const waitMs = Math.max(0, (stat.ad_end + latencyS) * 1000 - Date.now());
@@ -172,7 +175,7 @@ export function startTvbAdNotice(client: Lavamusic): void {
 					const prev = lastMode.get(player.guildId);
 					if (prev !== mode) {
 						lastMode.set(player.guildId, mode);
-						void editCard(client, card, mode === "ad", stat.track);
+						void editCard(client, card, mode === "ad", stat.track, stat.duck_ratio);
 					}
 				}
 			}
