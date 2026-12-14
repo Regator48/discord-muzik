@@ -1,10 +1,17 @@
 /**
- * Edits the radio's "now playing" card when the TVB relay switches into (or out
- * of) an ad break, instead of posting a new message every time.
+ * TVB ad-break handling, bot side.
  *
- * The relay exposes its live state on /health (`stations["tvb:X"].mode|track`);
- * FmRadio stores the card (`fmCard`: channelId/messageId/base description) on
- * the player when it tunes.
+ * During an ad break the relay keeps streaming the programme; the bot **ducks**
+ * its volume to ~25% with a slow fade, so the news audio is still there (just
+ * quiet) and nothing is missed. When the break ends the volume fades back.
+ *
+ * The relay publishes the live state on /health:
+ *   stations["tvb:X"] = { mode: "ad"|"program", ad_end: <epoch>,
+ *                         buffer_seconds: <relay queue in seconds> }
+ *
+ * Timing: the listener hears audio that is `D = relay buffer + Lavalink buffer`
+ * behind live, so the volume restore is scheduled at `ad_end + D`, not at the
+ * moment the relay notices the break ended (its cue arrives ~18 s late).
  */
 import { EmbedBuilder } from "discord.js";
 import type { Player } from "lavalink-client";
@@ -12,7 +19,12 @@ import type { Lavamusic } from "../structures/index";
 import logger from "../structures/Logger";
 
 const PROXY = process.env.LX_PROXY_URL ?? "http://lx-proxy:4568";
-const POLL_MS = 5000;
+const POLL_MS = 4000;
+const DUCK_RATIO = 0.25; // volume during ad breaks
+const FADE_MS = 2600; // "80s ending" style slow drop
+const FADE_STEPS = 8;
+/** Lavalink's own frame buffer, on top of the relay's queue. */
+const LAVALINK_LATENCY_S = 10;
 
 interface Card {
 	channelId: string;
@@ -23,16 +35,28 @@ interface Card {
 interface TvbStat {
 	mode?: string;
 	track?: string;
+	ad_end?: number;
+	buffer_seconds?: number;
 }
 
-/** last mode we applied, per guild (undefined = not observed yet) */
-const lastMode = new Map<string, string>();
+interface DuckState {
+	ducked: boolean;
+	prevVolume?: number;
+	restoreTimer?: ReturnType<typeof setTimeout>;
+}
 
-async function fetchTvbStat(): Promise<TvbStat | null> {
+const lastMode = new Map<string, string>();
+const ducks = new Map<string, DuckState>();
+
+interface TvbHealth {
+	stations?: Record<string, TvbStat & { buffer_seconds?: number }>;
+}
+
+async function fetchHealth(): Promise<TvbStat | null> {
 	try {
 		const res = await fetch(`${PROXY}/health`, { signal: AbortSignal.timeout(4000) });
 		if (!res.ok) return null;
-		const data = (await res.json()) as { stations?: Record<string, TvbStat> };
+		const data = (await res.json()) as TvbHealth;
 		const stations = data.stations ?? {};
 		const key = Object.keys(stations).find((k) => k.startsWith("tvb:"));
 		return key ? (stations[key] ?? null) : null;
@@ -46,54 +70,108 @@ function isTvb(player: Player): boolean {
 	return Boolean(fm?.key?.startsWith("tvb"));
 }
 
-async function editCard(client: Lavamusic, card: Card, stat: TvbStat): Promise<boolean> {
+async function fadeVolume(player: Player, from: number, to: number): Promise<void> {
+	const stepMs = Math.max(150, Math.round(FADE_MS / FADE_STEPS));
+	for (let i = 1; i <= FADE_STEPS; i++) {
+		const v = Math.max(1, Math.round(from + ((to - from) * i) / FADE_STEPS));
+		try {
+			await player.setVolume(v);
+		} catch {
+			return; // player went away mid-fade
+		}
+		await new Promise((r) => setTimeout(r, stepMs));
+	}
+}
+
+function duckTo(player: Player, state: DuckState): void {
+	if (state.ducked) return;
+	const cur = player.volume ?? 100;
+	state.prevVolume = cur;
+	state.ducked = true;
+	void fadeVolume(player, cur, Math.max(1, Math.round(cur * DUCK_RATIO)));
+}
+
+function restoreFrom(player: Player, state: DuckState): void {
+	if (!state.ducked) return;
+	state.ducked = false;
+	if (state.restoreTimer) {
+		clearTimeout(state.restoreTimer);
+		state.restoreTimer = undefined;
+	}
+	const back = state.prevVolume ?? 100;
+	void fadeVolume(player, player.volume ?? 25, back);
+}
+
+async function editCard(
+	client: Lavamusic,
+	card: Card,
+	ducked: boolean,
+	track?: string,
+): Promise<void> {
 	const channel = client.channels.cache.get(card.channelId);
-	if (!channel || !("messages" in channel)) return false;
-
+	if (!channel || !("messages" in channel)) return;
 	const message = await channel.messages.fetch(card.messageId).catch(() => null);
-	if (!message) return false;
+	if (!message) return;
 
-	const description =
-		stat.mode === "ad"
-			? `${card.description}\n\n📺 **廣告時段 · Ad break** — playing 🎵 **${stat.track ?? "music"}**`
-			: card.description;
+	const description = ducked
+		? `${card.description}\n\n📺 **廣告時段 · Ad break** — 🔉 volume ducked to ${Math.round(
+				DUCK_RATIO * 100,
+			)}%${track ? ` · live stream kept (no news missed)` : ""}`
+		: card.description;
 
 	const embed = message.embeds[0]
 		? EmbedBuilder.from(message.embeds[0]).setDescription(description)
 		: null;
 
-	try {
-		await message.edit(embed ? { embeds: [embed] } : { content: description });
-		return true;
-	} catch (error) {
-		logger.warn(`[FM] ad notice edit failed: ${error instanceof Error ? error.message : error}`);
-		return false;
-	}
+	await message
+		.edit(embed ? { embeds: [embed] } : { content: description })
+		.catch((error: unknown) =>
+			logger.warn(`[FM] ad notice edit failed: ${error instanceof Error ? error.message : error}`),
+		);
 }
 
 export function startTvbAdNotice(client: Lavamusic): void {
 	const timer = setInterval(async () => {
 		try {
-			const stat = await fetchTvbStat();
+			const stat = await fetchHealth();
 			if (!stat?.mode) return;
+
+			const latencyS = (stat.buffer_seconds ?? 8) + LAVALINK_LATENCY_S;
 
 			for (const player of client.manager.players.values()) {
 				if (!isTvb(player)) continue;
 
-				const prev = lastMode.get(player.guildId);
-				if (prev === stat.mode) continue;
-				lastMode.set(player.guildId, stat.mode);
+				const state = ducks.get(player.guildId) ?? { ducked: false };
+				ducks.set(player.guildId, state);
 
-				// First observation after a tune: remember it, don't edit.
-				if (prev === undefined) continue;
+				const mode = stat.mode;
+				if (mode === "ad" && !state.ducked) {
+					duckTo(player, state);
+					// Fade back exactly when the listener reaches the programme end.
+					if (stat.ad_end) {
+						const waitMs = Math.max(0, (stat.ad_end + latencyS) * 1000 - Date.now());
+						state.restoreTimer = setTimeout(() => {
+							restoreFrom(player, state);
+							ducks.set(player.guildId, { ducked: false });
+						}, waitMs);
+					}
+				} else if (mode === "program" && state.ducked && !state.restoreTimer) {
+					// Relay noticed the end before our timer — restore now.
+					restoreFrom(player, state);
+				}
 
+				// Status line on the now-playing card (edited, not a new message).
 				const card = player.get<Card>("fmCard");
-				if (!card) continue;
-
-				await editCard(client, card, stat);
+				if (card) {
+					const prev = lastMode.get(player.guildId);
+					if (prev !== mode) {
+						lastMode.set(player.guildId, mode);
+						void editCard(client, card, mode === "ad", stat.track);
+					}
+				}
 			}
 		} catch (error) {
-			logger.warn(`[FM] ad notice poll failed: ${error instanceof Error ? error.message : error}`);
+			logger.warn(`[FM] ad poll failed: ${error instanceof Error ? error.message : error}`);
 		}
 	}, POLL_MS);
 	timer.unref?.();

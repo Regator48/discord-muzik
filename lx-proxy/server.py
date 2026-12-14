@@ -812,7 +812,7 @@ def _new_route_stats():
 
 
 def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None,
-               mode=None, track=None):
+               mode=None, track=None, ad_end=None, buffer_seconds=None):
     now = time.time()
     with RELAY_STATS_LOCK:
         st = RELAY_STATS.setdefault(route, _new_route_stats())
@@ -834,6 +834,10 @@ def relay_stat(route, opens=0, started=0, closes=0, bytes_served=0, error=None,
             st["switched_at"] = now
         if track is not None:
             st["track"] = track
+        if ad_end is not None:
+            st["ad_end"] = ad_end
+        if buffer_seconds is not None:
+            st["buffer_seconds"] = buffer_seconds
 
 
 # --- HTTP Handler ---
@@ -858,6 +862,9 @@ def load_ad_files():
 
 
 AD_PLAYLIST_URL = os.environ.get("AD_PLAYLIST", "").strip()
+# duck = keep streaming the programme (the bot lowers its volume during ads);
+# replace = cut the source to the ad playlist (old behaviour).
+AD_BEHAVIOR = os.environ.get("AD_BEHAVIOR", "duck").strip().lower()
 AD_PLAYLIST_FILE = os.environ.get("AD_PLAYLIST_FILE", "/app/ad-playlist.json")
 AD_STATE_FILE = os.environ.get("AD_STATE_FILE", "/app/ad-state.json")
 
@@ -980,12 +987,12 @@ def tvb_audio_playlist_url(channel):
     return audio_url
 
 
-def tvb_ad_state(channel):
-    """Return "ad" or "program" from the stream's SCTE-35 DATERANGE cues.
+def tvb_ad_window(channel):
+    """Return ("ad"|"program", end_epoch|None) from the SCTE-35 DATERANGE cues.
 
     The IN cue (actual length) is only published after the break ends, so for a
     running break we fall back to the median length of the recent completed
-    breaks. That flips back at the real end instead of ~18 s late.
+    breaks. That predicts the real end instead of ~18 s late.
     """
     audio_url = tvb_audio_playlist_url(channel)
     playlist = curl_get(audio_url, timeout=10)
@@ -1019,14 +1026,20 @@ def tvb_ad_state(channel):
     completed = sorted(in_dur[k] for k in starts if k in in_dur)
     typical = completed[len(completed) // 2] if completed else 176.0
 
+    end_epoch = None
     for rid, start in starts.items():
         length = in_dur.get(rid)
         if length is None:
             # PLANNED-DURATION is a placeholder (540 s); the median is right.
             length = min(planned.get(rid, typical), typical)
         if start - 2 <= now < start + length + 0.5:
-            return "ad"
-    return "program"
+            end_epoch = start + length
+            return "ad", end_epoch
+    return "program", end_epoch
+
+
+def tvb_ad_state(channel):
+    return tvb_ad_window(channel)[0]
 
 
 class LXHandler(http.server.BaseHTTPRequestHandler):
@@ -1086,11 +1099,12 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                                     return
                                 time.sleep(0.5)
                             continue
-                        stt = tvb_ad_state(channel)
+                        stt, end_ts = tvb_ad_window(channel)
                         if stt and stt != last:
                             print(f"[relay] {route}: SCTE-35 now {stt}", flush=True)
                             flag["mode"] = stt
                             last = stt
+                        relay_stat(route, mode=stt, ad_end=end_ts)
                     except Exception as e:
                         print(f"[relay] {route}: ad watcher: {e}", flush=True)
                     # Poll fast: the ad window is only ~60-120 s and the HLS
@@ -1176,7 +1190,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     continue
                 mode_seen = flag["mode"]
                 while not flag["stop"]:
-                    if flag["mode"] != mode_seen:
+                    if flag["mode"] != mode_seen and AD_BEHAVIOR == "replace":
                         break
                     if buf_len[0] > BUF_MAX:
                         time.sleep(0.2)
@@ -1228,6 +1242,7 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
 
         # --- paced writer: steady 128 kbps out of the smoothing buffer --------
         started = False
+        last_buf_pub = 0.0
         last_ts = time.time()
         bucket = 0.0
         quiet_since = time.time()
@@ -1272,6 +1287,11 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
                     relay_stat(route, started=1)
 
                 relay_stat(route, bytes_served=len(chunk))
+                # Publish the queue depth in *audio* seconds (128 kbps): the bot
+                # uses it to time the volume restore to the listener's timeline.
+                if time.time() - last_buf_pub > 1:
+                    last_buf_pub = time.time()
+                    relay_stat(route, buffer_seconds=round(buf_len[0] / 16000, 1))
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
