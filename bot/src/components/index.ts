@@ -2,6 +2,7 @@
 // Run: bun run scripts/generate-registry.ts
 // biome-ignore-all lint: generated file
 
+import FmAdsToggle from "./buttons/FmAdsToggle";
 import FmStop from "./buttons/FmStop";
 import Forward from "./buttons/Forward";
 import LoadMore from "./buttons/LoadMore";
@@ -18,6 +19,7 @@ import VolumeDown from "./buttons/VolumeDown";
 import VolumeUp from "./buttons/VolumeUp";
 
 export const ComponentList = [
+	FmAdsToggle,
 	FmStop,
 	Forward,
 	LoadMore,

@@ -39,6 +39,7 @@ const PICK_TIMEOUT_MS = 60_000;
 /** Unique per guild+invoker so two `r!fm` pickers in one guild can't cross-wire. */
 const fmPickId = (guildId: string, userId: string): string => `fm:pick:${guildId}:${userId}`;
 const fmStopId = (guildId: string, userId: string): string => `fm:stop:${guildId}:${userId}`;
+const fmAdsId = (guildId: string, userId: string): string => `fm:ads:${guildId}:${userId}`;
 
 const GROUP_TITLE: Record<HkGroup, string> = {
 	RTHK: "📻 香港電台 RTHK",
@@ -151,9 +152,16 @@ export default class FmRadio extends Command {
 			.setStyle(ButtonStyle.Danger)
 			.setDisabled(disabled);
 
+		const ads = new ButtonBuilder()
+			.setCustomId(fmAdsId(guildId, userId))
+			.setLabel("Ad music: on")
+			.setEmoji("🔊")
+			.setStyle(ButtonStyle.Secondary)
+			.setDisabled(disabled);
+
 		return [
 			new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select),
-			new ActionRowBuilder<ButtonBuilder>().addComponents(stop),
+			new ActionRowBuilder<ButtonBuilder>().addComponents(stop, ads),
 		];
 	}
 
@@ -166,6 +174,11 @@ export default class FmRadio extends Command {
 					.setLabel("Stop radio")
 					.setEmoji("⏹️")
 					.setStyle(ButtonStyle.Danger),
+				new ButtonBuilder()
+					.setCustomId(fmAdsId(guildId, userId))
+					.setLabel("Ad music: on")
+					.setEmoji("🔊")
+					.setStyle(ButtonStyle.Secondary),
 			),
 		];
 	}
