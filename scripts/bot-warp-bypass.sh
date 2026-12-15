@@ -38,6 +38,12 @@ if command -v nft >/dev/null; then
     nft insert rule inet cloudflare-warp output meta mark 0x100cf accept \
       && echo "nft: output accept for mark 0x100cf"
   fi
+  # Direct (non-WARP) traffic from the bot containers must be allowed out —
+  # warp-svc rewrites its nftables on every reconnect and drops it otherwise.
+  if ! nft list chain inet cloudflare-warp output 2>/dev/null | grep -q "ip saddr $GUILD_NET accept"; then
+    nft insert rule inet cloudflare-warp output ip saddr $GUILD_NET accept \
+      && echo "nft: output accept for $GUILD_NET"
+  fi
   if ! nft list chain inet cloudflare-warp input 2>/dev/null | grep -q "ct state established,related"; then
     nft insert rule inet cloudflare-warp input ct state established,related accept \
       && echo "nft: input accept for established"
