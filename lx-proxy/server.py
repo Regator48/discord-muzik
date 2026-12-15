@@ -1143,11 +1143,12 @@ class LXHandler(http.server.BaseHTTPRequestHandler):
         # TCP backpressure; feeding it exactly 1x starves the decoder every few
         # frames, which makes Koe emit silence frames + speaking 0/1 toggles and
         # Discord rate-limits the voice gateway (4021).
-        # Pace at 1x realtime. Combined with the 4-segment lookback this keeps
-        # the queue full (buffer_seconds ~30): the writer must NOT dump into
-        # Lavalink as fast as it accepts, or the queue collapses to <1 s and the
-        # decoder starves between HLS segments (start-of-stream stutter).
-        RATE = 16000            # bytes/s of paced output (128 kbps)
+        # Deliver unpaced: the pre-buffer + 4-segment lookback give the relay a
+        # ~30 s reservoir, and Lavaplayer only fills its 10 s frame buffer when
+        # we hand it audio faster than realtime. Pacing at 1x left Lavaplayer
+        # with jitter-headroom only -> start-of-stream stutter. TCP backpressure
+        # paces us once the downstream buffers are full.
+        RATE = 4_000_000        # effectively unpaced (bytes/s cap)
                                 # and TCP backpressure paces us. Any sleep-based pacing
                                 # leaves only ~0.1 s queued, the decoder starves ~1x/s and
                                 # Koe re-announces speaking, which rate-limits the gateway.
